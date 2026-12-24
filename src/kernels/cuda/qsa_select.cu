@@ -463,10 +463,10 @@ __device__ __forceinline__ void select_digit(const int* hist, int above, int64_t
 __device__ __forceinline__ int fit(int left, int w) { return left < 0 ? 0 : (left > w ? w : left); }
 
 // One radix pass's count: the digit at `shift` of each of a thread's blocks whose key's higher digits are the prefix's,
-// R cells a block, into its warp's histogram `whist` - block b0 + i * T + t of row i, those below e1, the first ROWS
+// C cells a block, into its warp's histogram `whist` - block b0 + i * T + t of row i, those below e1, the first ROWS
 // rows' keys from registers, the others' from their scores; a run of one digit is added at once - and thread 0 adds
 // the tail block's tail_w cells (key tkey).
-template <int ROWS, int T>
+template <int C, int ROWS, int T>
 __device__ __forceinline__ void count_digits(const uint32_t (&key)[ROWS], const float* __restrict__ sc, int64_t b0,
                                              int64_t e1, int nrows, int t, uint32_t tkey, int tail_w, uint32_t prefix,
                                              int shift, int* whist) {
@@ -480,7 +480,7 @@ __device__ __forceinline__ void count_digits(const uint32_t (&key)[ROWS], const 
             cd = d;
             cc = 0;
         }
-        cc += R;
+        cc += C;
     };
 #pragma unroll
     for (int i = 0; i < ROWS; ++i)
@@ -519,6 +519,7 @@ __device__ __forceinline__ void take_digit(const int* hist, int64_t width, int w
 // ballots within a (row, warp), one scan over the (row, warp) totals.  The tail block (n_bid) is thread 0's.
 // Shared memory (topk_smem_bytes): the per-warp histograms, then in the same room the (row, warp) tables of `tab_rows`
 // rows and the output; past TOPK_TAB_ROWS rows the tables outgrow the histograms.
+template <int C>
 __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restrict__ scores,
                                                             const int32_t* __restrict__ steps, int64_t max_blocks,
                                                             int64_t cap, int tab_rows, int32_t* __restrict__ ids) {
@@ -536,7 +537,7 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
         return;
     }
     const float* sc = scores + qi * max_blocks;
-    const int tail_w = (int) (n_kv - n_bid * R);   // the cells of block n_bid, 0..3
+    const int tail_w = (int) (n_kv - n_bid * C);   // the cells of block n_bid, 0..3
     const int nrows = (int) ((n_bid + TOPK_T - 1) / TOPK_T);
     uint32_t key[TOPK_ROWS];
 #pragma unroll
@@ -552,7 +553,7 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
     for (int shift = 24; shift >= 0; shift -= 8) {
         for (int i = lane; i < 256; i += 32) whist[i] = 0;
         __syncwarp();
-        count_digits<TOPK_ROWS, TOPK_T>(key, sc, 0, n_bid, nrows, t, tkey, tail_w, prefix, shift, whist);
+        count_digits<C, TOPK_ROWS, TOPK_T>(key, sc, 0, n_bid, nrows, t, tkey, tail_w, prefix, shift, whist);
         __syncthreads();
         if (t < 256) {
             int s = 0;
@@ -578,8 +579,8 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
         const unsigned mg = __ballot_sync(kFullMask, in && key[i] > thr),
                        me = __ballot_sync(kFullMask, in && key[i] == thr);
         if (lane == 0) {
-            tab_gt[i * 32 + warp] = R * __popc(mg);
-            tab_eq[i * 32 + warp] = R * __popc(me);
+            tab_gt[i * 32 + warp] = C * __popc(mg);
+            tab_eq[i * 32 + warp] = C * __popc(me);
         }
     }
     for (int i = TOPK_ROWS; i < nrows; ++i) {
@@ -587,8 +588,8 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
         const uint32_t k = in ? row_key(i) : 0u;
         const unsigned mg = __ballot_sync(kFullMask, in && k > thr), me = __ballot_sync(kFullMask, in && k == thr);
         if (lane == 0) {
-            tab_gt[i * 32 + warp] = R * __popc(mg);
-            tab_eq[i * 32 + warp] = R * __popc(me);
+            tab_gt[i * 32 + warp] = C * __popc(mg);
+            tab_eq[i * 32 + warp] = C * __popc(me);
         }
     }
     __syncthreads();
@@ -619,12 +620,12 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
         const bool g = in && k > thr, q = in && k == thr;
         const unsigned mg = __ballot_sync(kFullMask, g), me = __ballot_sync(kFullMask, q);
         if (!g && !q) return;
-        const int gb = tab_gt[i * 32 + warp] + R * __popc(mg & lt);
-        const int eb = tab_eq[i * 32 + warp] + R * __popc(me & lt);
+        const int gb = tab_gt[i * 32 + warp] + C * __popc(mg & lt);
+        const int eb = tab_eq[i * 32 + warp] + C * __popc(me & lt);
         const int pos = gb + (eb < budget ? eb : budget);
-        const int take = g ? R : fit(budget - eb, R);
+        const int take = g ? C : fit(budget - eb, C);
         const int64_t b = (int64_t) i * TOPK_T + t;
-        for (int c = 0; c < take; ++c) obuf[pos + c] = (int32_t) (b * R + c);
+        for (int c = 0; c < take; ++c) obuf[pos + c] = (int32_t) (b * C + c);
     };
 #pragma unroll
     for (int i = 0; i < TOPK_ROWS; ++i) {
@@ -638,7 +639,7 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
     if (t == 0 && tail_w > 0) {   // the tail block comes last
         const int pos = gt_all + (eq_all < budget ? eq_all : budget);
         const int take = tkey > thr ? tail_w : (tkey == thr ? fit(budget - eq_all, tail_w) : 0);
-        for (int c = 0; c < take; ++c) obuf[pos + c] = (int32_t) (n_bid * R + c);
+        for (int c = 0; c < take; ++c) obuf[pos + c] = (int32_t) (n_bid * C + c);
     }
     __syncthreads();
     for (int64_t j = t; j < width; j += TOPK_T) out[j] = obuf[j];
@@ -683,6 +684,7 @@ __device__ __forceinline__ void query_barrier(unsigned* arrived, unsigned target
     __syncthreads();
 }
 
+template <int C>
 __global__ void __launch_bounds__(MT_T) block_topk_multi_kernel(const float* __restrict__ scores,
                                                                 const int32_t* __restrict__ steps, int64_t max_blocks,
                                                                 int64_t cap, int32_t* __restrict__ ids) {
@@ -703,7 +705,7 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_kernel(const float* __r
     if (c >= A) return;
     TopkSync& sy = g_topk_sync[q];
     const int64_t b0 = nb * c / A, b1 = nb * (c + 1) / A, e1 = b1 < n_bid ? b1 : n_bid;   // complete blocks [b0, e1)
-    const int tail_w = c == A - 1 ? (int) (n_kv - n_bid * R) : 0;                         // block n_bid's cells
+    const int tail_w = c == A - 1 ? (int) (n_kv - n_bid * C) : 0;                         // block n_bid's cells
     const int nrows = (int) ((e1 - b0 + MT_T - 1) / MT_T);
     const float* sc = scores + (int64_t) q * max_blocks;
     uint32_t key[MT_ROWS];
@@ -720,7 +722,7 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_kernel(const float* __r
         const int shift = 24 - 8 * p;
         for (int i = lane; i < 256; i += 32) whist[warp][i] = 0;
         __syncwarp();
-        count_digits<MT_ROWS, MT_T>(key, sc, b0, e1, nrows, t, tkey, tail_w, prefix, shift, whist[warp]);
+        count_digits<C, MT_ROWS, MT_T>(key, sc, b0, e1, nrows, t, tkey, tail_w, prefix, shift, whist[warp]);
         __syncthreads();
         int s = 0;
 #pragma unroll
@@ -741,15 +743,15 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_kernel(const float* __r
 #pragma unroll
     for (int i = 0; i < MT_ROWS; ++i)
         if (b0 + (int64_t) i * MT_T + t < e1) {
-            gt += key[i] > thr ? R : 0;
-            eq += key[i] == thr ? R : 0;
+            gt += key[i] > thr ? C : 0;
+            eq += key[i] == thr ? C : 0;
         }
     for (int i = MT_ROWS; i < nrows; ++i) {
         const int64_t b = b0 + (int64_t) i * MT_T + t;
         if (b < e1) {
             const uint32_t k = canonical_order_key(sc[b]);
-            gt += k > thr ? R : 0;
-            eq += k == thr ? R : 0;
+            gt += k > thr ? C : 0;
+            eq += k == thr ? C : 0;
         }
     }
     gt = warp_sum(gt);
@@ -811,8 +813,8 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_kernel(const float* __r
         const bool g = in && k > thr, e = in && k == thr;
         const unsigned mg = __ballot_sync(kFullMask, g), me = __ballot_sync(kFullMask, e);
         if (lane == 0) {
-            s_g[warp] = R * __popc(mg);
-            s_e[warp] = R * __popc(me);
+            s_g[warp] = C * __popc(mg);
+            s_e[warp] = C * __popc(me);
         }
         __syncthreads();
         int gb = g_run, eb = e_run, rg = 0, re = 0;
@@ -827,11 +829,11 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_kernel(const float* __r
         }
         __syncthreads();
         if (g || e) {
-            gb += R * __popc(mg & lt);
-            eb += R * __popc(me & lt);
+            gb += C * __popc(mg & lt);
+            eb += C * __popc(me & lt);
             const int pos = gb + (eb < budget ? eb : budget);
-            const int take = g ? R : fit(budget - eb, R);
-            for (int j = 0; j < take; ++j) out[pos + j] = (int32_t) (b * R + j);
+            const int take = g ? C : fit(budget - eb, C);
+            for (int j = 0; j < take; ++j) out[pos + j] = (int32_t) (b * C + j);
         }
         g_run += rg;
         e_run += re;
@@ -839,7 +841,7 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_kernel(const float* __r
     if (t == 0 && tail_w > 0) {   // the tail block comes last
         const int pos = g_run + (e_run < budget ? e_run : budget);
         const int take = tkey > thr ? tail_w : (tkey == thr ? fit(budget - e_run, tail_w) : 0);
-        for (int j = 0; j < take; ++j) out[pos + j] = (int32_t) (n_bid * R + j);
+        for (int j = 0; j < take; ++j) out[pos + j] = (int32_t) (n_bid * C + j);
     }
 }
 
@@ -915,13 +917,13 @@ size_t topk_smem_bytes(int64_t tab_rows, int64_t cap) {
 // The dynamic shared memory a block of block_topk_kernel can have on the current device, read once a device
 size_t topk_smem_limit() {
     static PerDevice<size_t> of_device;
-    return of_device.get("qsa_block_topk", [](int dev) {
+    return of_device.get("topk_cells", [](int dev) {
         int optin = 0;
         cudaFuncAttributes fa{};
         if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess ||
-            cudaFuncGetAttributes(&fa, block_topk_kernel) != cudaSuccess) {
+            cudaFuncGetAttributes(&fa, block_topk_kernel<R>) != cudaSuccess) {
             (void) cudaGetLastError();
-            cuda_failed("qsa_block_topk: the card's shared memory a block");
+            cuda_failed("topk_cells: the card's shared memory a block");
         }
         return (size_t) optin > fa.sharedSizeBytes ? (size_t) optin - fa.sharedSizeBytes : 0;
     });
@@ -934,58 +936,71 @@ int64_t qsa_select_max_cells(const QsaShapes& s) {
     return ints > 0 ? ints / 64 * TOPK_T * R : 0;
 }
 
-void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
-                    const QsaShapes& s, int32_t* ids, void* stream) {
-    if (nq <= 0) return;
-    const int64_t tab_rows = topk_tab_rows(max_blocks);
-    const size_t smem = topk_smem_bytes(tab_rows, cap);
-    if (s.idx_block != R || cap < qsa_max_selection_width(s) || max_blocks < 2) {
-        refuse("qsa_block_topk: unsupported geometry or cap");
-    }
+namespace {
+
+// topk_cells for entries of C cells
+template <int C>
+void topk_launch(const float* scores, const int32_t* steps, int64_t nq, int64_t max_entries, int64_t cap, int32_t* ids,
+                 cudaStream_t stream, bool beside_waits) {
     if (nq <= MT_MAXQ) {
         // the chunks a query: from the capacity, at most what stays resident with the other queries' (the barriers)
         static PerDevice<int> resident_of;
-        const int resident = resident_of.get("qsa_block_topk", [](int) {
+        const int resident = resident_of.get("topk_cells", [](int) {
             int per_sm = 0;
-            if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, block_topk_multi_kernel, MT_T, 0) !=
+            if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, block_topk_multi_kernel<C>, MT_T, 0) !=
                 cudaSuccess) {
                 (void) cudaGetLastError();
-                cuda_failed("qsa_block_topk: the kernel's blocks an SM");
+                cuda_failed("topk_cells: the kernel's blocks an SM");
             }
-            return device_sms("qsa_block_topk") * per_sm;
+            return device_sms("topk_cells") * per_sm;
         });
-        const int64_t want = (max_blocks - 1 + MT_CHUNK - 1) / MT_CHUNK;
-        const int64_t nch = std::max<int64_t>(1, std::min<int64_t>({want, (int64_t) MT_MAXCH, resident / nq}));
+        const int64_t want = (max_entries - 1 + MT_CHUNK - 1) / MT_CHUNK, room = beside_waits ? resident / 2 : resident;
+        const int64_t nch = std::max<int64_t>(1, std::min<int64_t>({want, (int64_t) MT_MAXCH, room / nq}));
         cudaLaunchAttribute coop{};
         coop.id = cudaLaunchAttributeCooperative;
         coop.val.cooperative = 1;
         cudaLaunchConfig_t cfg{};
         cfg.gridDim = dim3((unsigned) nch, (unsigned) nq);
         cfg.blockDim = dim3(MT_T);
-        cfg.stream = (cudaStream_t) stream;
+        cfg.stream = stream;
         cfg.attrs = &coop;
         cfg.numAttrs = 1;
         if (const cudaError_t e =
-                cudaLaunchKernelEx(&cfg, block_topk_multi_kernel, scores, steps, max_blocks, cap, ids);
+                cudaLaunchKernelEx(&cfg, block_topk_multi_kernel<C>, scores, steps, max_entries, cap, ids);
             e != cudaSuccess) {
             (void) cudaGetLastError();
-            cuda_failed("qsa_block_topk: %lld thread blocks at once: %s", (long long) (nch * nq),
-                        cudaGetErrorString(e));
+            cuda_failed("topk_cells: %lld thread blocks at once: %s", (long long) (nch * nq), cudaGetErrorString(e));
         }
         return;
     }
     // the kernel opted in to all the shared memory a block can have, once a device
-    const size_t limit = topk_smem_limit();
+    const int64_t tab_rows = topk_tab_rows(max_entries);
+    const size_t smem = topk_smem_bytes(tab_rows, cap), limit = topk_smem_limit();
     if (smem > limit)
-        refuse("qsa_block_topk: %lld blocks are past this GPU's selection capacity", (long long) max_blocks);
+        refuse("topk_cells: %lld entries are past this GPU's selection capacity", (long long) max_entries);
     static SmemOnce opt_in;
-    opt_in(block_topk_kernel, (int) limit, "qsa_block_topk");
-    block_topk_kernel<<<(unsigned) nq, TOPK_T, smem, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap,
-                                                                              (int) tab_rows, ids);
+    opt_in(block_topk_kernel<C>, (int) limit, "topk_cells");
+    block_topk_kernel<C><<<(unsigned) nq, TOPK_T, smem, stream>>>(scores, steps, max_entries, cap, (int) tab_rows, ids);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        cuda_failed("qsa_block_topk: %s", cudaGetErrorString(e));
+        cuda_failed("topk_cells: %s", cudaGetErrorString(e));
     }
+}
+
+}   // namespace
+
+void topk_cells(const float* scores, const int32_t* steps, int64_t nq, int64_t max_entries, int64_t cap, int cells,
+                int32_t* ids, void* stream, bool beside_waits) {
+    if (nq <= 0) return;
+    if (max_entries < 2 || (cells != 1 && cells != R)) refuse("topk_cells: unsupported entries");
+    const auto launch = cells == 1 ? topk_launch<1> : topk_launch<R>;
+    launch(scores, steps, nq, max_entries, cap, ids, (cudaStream_t) stream, beside_waits);
+}
+
+void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                    const QsaShapes& s, int32_t* ids, void* stream) {
+    if (s.idx_block != R || cap < qsa_max_selection_width(s)) refuse("qsa_block_topk: unsupported geometry or cap");
+    topk_cells(scores, steps, nq, max_blocks, cap, R, ids, stream);
 }
 
 }   // namespace lamina::kernels

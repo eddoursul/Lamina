@@ -24,6 +24,10 @@ inline std::string kernel_limits(const Geometry& g) {
     if (g.idx_heads != k::kIdxHeads || g.idx_dim != k::kIdxDim)
         return no("an indexer of " + to_string(g.idx_heads) + " heads of " + to_string(g.idx_dim) + " values",
                   to_string(k::kIdxHeads) + " of " + to_string(k::kIdxDim));
+    if (g.idx_pool != k::kIdxPool || !g.idx_tail)
+        return no("an indexer over " + to_string(g.idx_pool) + " cells a key" +
+                      (g.idx_tail ? "" : " without the query's own"),
+                  to_string(k::kIdxPool) + ", the query's own always attended");
     for (int64_t h : g.n_head)
         if (h % k::kHeadGroup != 0)
             return no("a layer of " + to_string(h) + " heads", "whole groups of " + to_string(k::kHeadGroup));

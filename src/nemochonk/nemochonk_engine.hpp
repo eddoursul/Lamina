@@ -105,7 +105,7 @@ struct Card {
     void* escr = nullptr;   // the grouped experts' scratch
     // the indexer's scores [Engine::score_rows][ctx] and picks [tmax][top_k]; the attention's partials
     float* scores = nullptr;
-    int32_t* sel = nullptr;
+    int32_t *sel = nullptr, *steps = nullptr;   // (a window's rows' records for its selection: k_scores)
     float *pm = nullptr, *pl = nullptr, *pacc = nullptr;
     int score_blocks = 1;      // k_scores' blocks a row: the context's tiles, a full wave of the card at most
     int32_t* pos0 = nullptr;   // [0] the position, [1..] the tokens

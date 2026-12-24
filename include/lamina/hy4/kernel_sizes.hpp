@@ -10,6 +10,7 @@ inline constexpr int kRot = 64;             // a head's rotated values (n_rot): 
 inline constexpr int kHead = 256;           // a query head's values before absorption (k_head: its nope, then kRot)
 inline constexpr int kIdxHeads = 16;        // the indexer's heads: the prompt's scores take them as one m-tile
 inline constexpr int kIdxDim = 128;         // the indexer's key values
+inline constexpr int kIdxPool = 4;          // cells a pooled key covers: a group of the selection's
 inline constexpr int kHeadGroup = 32;       // a block's heads (fa_tile32's rows): a layer's heads in whole groups
 inline constexpr int kHcMax = 4;            // hyper-connection streams at most: a layer's 2 hc mixes, k_hc_pre1's sums
 inline constexpr int kExpertMax = 1024;     // experts a layer at most: k_route's thread an expert

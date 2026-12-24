@@ -43,11 +43,13 @@ struct Geometry {
     int64_t mrope[3] = {12, 10, 10};
 
     // the sparse layers' indexer
-    int64_t idx_heads = 0;      ///< attention.indexer.head_count (16)
-    int64_t idx_dim = 0;        ///< attention.indexer.key_length (128): rope on its last n_rot values
-    int64_t idx_top_k = 0;      ///< attention.indexer.top_k (2,048): cells a query attends at most
-    int64_t idx_pool = 0;       ///< attention.indexer.kpool (4): cells a pooled key covers
-    bool idx_tail = false;      ///< attention.indexer.kpool_select_tail: the query's own group is always attended
+    int64_t idx_heads = 0;   ///< attention.indexer.head_count (16)
+    int64_t idx_dim = 0;     ///< attention.indexer.key_length (128): rope on its last n_rot values
+    int64_t idx_top_k = 0;   ///< attention.indexer.top_k (2,048): cells a query attends at most
+    int64_t idx_pool = 0;    ///< attention.indexer.kpool (4): cells a pooled key covers
+    bool idx_tail = false;   ///< attention.indexer.kpool_select_tail: the query's own group is always attended
+    /// the groups the indexer picks for a query, its own group beside them
+    int64_t idx_reach() const { return idx_top_k / idx_pool - 1; }
     std::vector<uint8_t> idx;   ///< attention.indexer.types, per trunk layer (the MTP block always has one)
 
     // iHC

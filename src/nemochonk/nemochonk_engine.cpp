@@ -11,6 +11,7 @@
 #include "lamina/core/state_copy.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
+#include "lamina/kernels/qsa.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/platform/units.hpp"
 
@@ -324,6 +325,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
         pacc = dzero<float>(parts * g.head_dim);
         pm = dzero<float>(parts);
         pl = dzero<float>(parts);
+        steps = dzero<int32_t>((size_t) kMaxT * K::kStepCount);
         if (s + 1 == S) {
             logits = dzero<float>((size_t) kMaxT * g.n_vocab);
             pick = dzero<int32_t>(kMaxT);

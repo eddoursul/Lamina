@@ -209,7 +209,8 @@ void Engine::make_buffers() {
     ikq = dalloc<uint8_t>(T * idd / 32 * q81);
     ivg = dalloc<float>(T * 2 * idd);
     iw = dalloc<float>(T * ih);
-    scores = dalloc<float>(T * (size_t) (ctx / g.idx_pool));
+    scores = dalloc<float>(T * (size_t) score_row());
+    sel_steps = dalloc<int32_t>(T * lamina::kernels::kStepCount);
     cells_swa = dalloc<int32_t>(T * (size_t) g.n_swa);
     cells_sel = dalloc<int32_t>(T * (size_t) g.idx_top_k);
     n_swa = dalloc<int32_t>(T);
@@ -1261,7 +1262,7 @@ void Prompt::make_buffers() {
     CK(cudaMemset(hids, 0, (size_t) hids_rows * 4));
     hb = dalloc<int32_t>(kG + 1);
     lalloc(lin, ((size_t) g.n_swa + T) * hy4k::kKvRow);
-    const size_t ih = (size_t) g.idx_heads, idd = (size_t) g.idx_dim, ld = (size_t) (E.ctx / g.idx_pool);
+    const size_t ih = (size_t) g.idx_heads, idd = (size_t) g.idx_dim, ld = (size_t) E.score_row();
     lalloc(iq, T * ih * idd);
     lalloc(ik, T * idd);
     lalloc(ikq, MMQ::q8_bytes((int64_t) T, (int64_t) idd));
@@ -1272,6 +1273,7 @@ void Prompt::make_buffers() {
     lalloc(scores, (size_t) R * ld);
     lalloc(cells, T * (size_t) g.idx_top_k);
     lalloc(ncells, T);
+    lalloc(sel_steps, (size_t) R * lamina::kernels::kStepCount);
     const size_t n_mod = g.eng_layers.size(), eh = (size_t) g.eng_heads(), ed = (size_t) g.eng_dim;
     lalloc(eraw, n_mod * T * eh * ed);
     lalloc(erows, T * eh * ed);

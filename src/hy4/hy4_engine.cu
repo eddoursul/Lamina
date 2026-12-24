@@ -183,14 +183,13 @@ void Engine::indexer(Layer& l, int T, cudaStream_t is) {
     hy4k::k_tail_store<<<T, 128, 0, is>>>(ivg, ivg + (size_t) kMaxT * idd, l.tail, pos_d, kTail, idd);
     hy4k::k_pool_rows<<<T, 128, 0, is>>>(l.tail, kTail, idd, pool_n, l.ape, l.ipool_norm, g.eps, l.theta, (int) g.n_rot,
                                          pos_d, l.pooled, mr);
-    const int reach = (int) (g.idx_top_k / pool_n - (g.idx_tail ? 1 : 0));
+    const int reach = (int) g.idx_reach(), ld = (int) score_row();
     hy4k::k_gemv_f32<<<dim3((unsigned) ((ih + (hy4k::kGemvRows - 1)) / hy4k::kGemvRows), T), hy4k::kThreads, 0, is>>>(
         l.iproj, xn, iw, N, ih, 1.0f / sqrtf((float) (idd * ih)));
-    const size_t smem = ((size_t) ih * idd + ih) * sizeof(float);
-    hy4k::k_index_scores_pos<<<dim3(kScoreBlocks, T), hy4k::kThreads, smem, is>>>(
-        iq, iw, l.pooled, pos_d, pool_n, reach, ih, idd, scores, (int) (ctx / pool_n));
-    hy4k::k_select_cells<<<T, hy4k::kSelectThreads, 0, is>>>(scores, (int) (ctx / pool_n), pos_d, pool_n, reach,
-                                                             cells_sel, (int) g.idx_top_k, n_sel);
+    hy4p::k_index_scores_mma<<<dim3(blocks(T, hy4k::kRowWarps), kScoreBlocks), hy4k::kThreads, 0, is>>>(
+        iq, iw, l.pooled, pos_d, pool_n, reach, 0, T, scores, ld);
+    hy4k::k_select_steps<<<1, kMaxT, 0, is>>>(pos_d, T, pool_n, reach, scores, ld, sel_steps, n_sel);
+    K::topk_cells(scores, sel_steps, T, ld, g.idx_top_k, pool_n, cells_sel, is);
 }
 
 void Engine::dense_ffn(Layer& l, int T) {
@@ -842,27 +841,19 @@ void Prompt::indexer(Layer& l, int T, int64_t p0) {
                                              posc + (T - keep), kTail, idd);
     hy4k::k_gemv_f32<<<dim3((unsigned) ((ih + (hy4k::kGemvRows - 1)) / hy4k::kGemvRows), T), hy4k::kThreads, 0, st>>>(
         l.iproj, xn, iw, N, ih, 1.0f / sqrtf((float) (idd * ih)));
-    const int reach = (int) (g.idx_top_k / pool_n - (g.idx_tail ? 1 : 0));
-    const int ld = (int) (E.ctx / pool_n);
+    const int reach = (int) g.idx_reach(), ld = (int) E.score_row();
     for (int r0 = 0; r0 < T; r0 += R) {
         const int rr = std::min(R, T - r0);
         const int vis_max = (int) ((p0 + r0 + rr - 1) / pool_n);
-        static const bool f32 = std::getenv("LAMINA_HY4_IDX_F32") != nullptr;   // the decode's FP32 scores (A/B)
-        if (vis_max > reach && f32) {
-            const size_t smem = ((size_t) ih * idd + ih) * sizeof(float);
-            hy4k::k_index_scores_pos<<<dim3(kScoreBlocks, rr), hy4k::kThreads, smem, st>>>(
-                iq + (size_t) r0 * ih * idd, iw + (size_t) r0 * ih, l.pooled, posc + r0, pool_n, reach, ih, idd, scores,
-                ld);
-        } else if (vis_max > reach) {
+        if (vis_max > reach) {
             const int splits = std::max(1, std::min(64, (vis_max + 1023) / 1024));
-            const int per = (vis_max + splits - 1) / splits / hy4p::kIdxTile * hy4p::kIdxTile + hy4p::kIdxTile;
-            hy4p::k_index_scores_mma<<<dim3((unsigned) ((rr + (hy4k::kRowWarps - 1)) / hy4k::kRowWarps),
-                                            (unsigned) splits),
-                                       hy4k::kThreads, 0, st>>>(iq, iw, l.pooled, posc, pool_n, reach, r0, rr, per,
-                                                                scores, ld);
+            hy4p::k_index_scores_mma<<<dim3(blocks(rr, hy4k::kRowWarps), splits), hy4k::kThreads, 0, st>>>(
+                iq, iw, l.pooled, posc, pool_n, reach, r0, rr, scores, ld);
         }
-        hy4k::k_select_cells<<<rr, hy4k::kSelectThreads, 0, st>>>(
-            scores, ld, posc + r0, pool_n, reach, cells + (size_t) r0 * g.idx_top_k, (int) g.idx_top_k, ncells + r0);
+        hy4k::k_select_steps<<<blocks(rr), hy4k::kThreads, 0, st>>>(posc + r0, rr, pool_n, reach, scores, ld, sel_steps,
+                                                                    ncells + r0);
+        lamina::kernels::topk_cells(scores, sel_steps, rr, ld, g.idx_top_k, pool_n, cells + (size_t) r0 * g.idx_top_k,
+                                    st);
     }
 }
 

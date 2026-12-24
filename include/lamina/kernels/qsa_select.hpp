@@ -16,6 +16,7 @@
 //                      sort by score and index).  Up to 8 queries (decode windows) in one launch over many 256-thread
 //                      blocks, a query's blocks in chunks that meet at barriers in device memory (calls on a GPU must
 //                      not overlap); more queries: one 1024-thread block per query.
+//   topk_cells       : the same selection for another indexer's scores.
 //
 // Queries carry their own step record (pos, n_kv, n_bid, width) as everywhere else in QSA.
 #pragma once
@@ -47,5 +48,12 @@ int64_t qsa_select_max_cells(const QsaShapes& s);
 /// max_cells / idx_block + 2: the tail block and one more); past them a selection would be silently wrong.
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                     const QsaShapes& s, int32_t* ids, void* stream);
+
+/// Each query's `width` cells of the highest scores by its step record (n_kv, n_bid, width), an entry's score counting
+/// for `cells` cells (1 or 4), entry n_bid the cells past the n_bid whole ones (none: n_kv = n_bid * cells).  The rest
+/// as qsa_block_topk (max_entries its max_blocks).  `beside_waits`: kernels on the card's other streams may wait for
+/// another card, which may wait for this one: a window's blocks, all resident at once, leave half the card free.
+void topk_cells(const float* scores, const int32_t* steps, int64_t nq, int64_t max_entries, int64_t cap, int cells,
+                int32_t* ids, void* stream, bool beside_waits = false);
 
 }   // namespace lamina::kernels

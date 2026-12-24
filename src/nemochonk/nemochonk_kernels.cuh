@@ -6,7 +6,9 @@
 
 #include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/fa_q8.cuh"
+#include "lamina/kernels/order_key.cuh"
 #include "lamina/kernels/q8_rows.hpp"
+#include "lamina/kernels/qsa.hpp"
 #include "lamina/kernels/warp.cuh"
 #include "lamina/nemochonk/geometry.hpp"
 #include "lamina/nemochonk/kernel_sizes.hpp"
@@ -19,6 +21,7 @@
 namespace nck {
 
 using namespace lamina::nemochonk::sizes;
+using lamina::kernels::canonical_order_key;
 using lamina::kernels::relu2_soft;
 using lamina::kernels::sigmoid_fast;
 using lamina::kernels::silu_fast;
@@ -491,14 +494,22 @@ __device__ __forceinline__ void index_scores(const __half* key, const float4* qs
 /// (llama.cpp's lightning indexer, its weights scaled first), row t's in scores[t - r0].  A block takes R rows, so the
 /// keys are read once for them; one whose rows see no more than `top_k` cells ends (they attend every cell).  Grid
 /// (blocks a row, each taking every gridDim.x-th tile of 256 cells; ceil(nr / R)): its size the context's, not the
-/// position's (a graph's launch).
+/// position's (a graph's launch).  `steps` (null: none): each row's record for lamina::kernels::topk_cells.
 template <int R>
 __global__ void __launch_bounds__(kScoreCells) k_scores(const float* q, const float* w, int heads, const __half* keys,
                                                         const int32_t* pos0, int top_k, int r0, int nr, float wscale,
-                                                        float* scores, size_t ld) {
+                                                        float* scores, size_t ld, int32_t* steps) {
     __shared__ float4 qs[R * kIdxHeadsMax * kIdxDim / 4];
     __shared__ float ws[R][kIdxHeadsMax];
     const int first = blockIdx.y * R, rows = min(R, nr - first), n = seen(pos0, r0 + first + rows - 1);
+    if (steps && blockIdx.x == 0 && threadIdx.x < rows) {
+        namespace k = lamina::kernels;
+        int32_t* rec = steps + (size_t) (first + threadIdx.x) * k::kStepCount;
+        const int sees = seen(pos0, r0 + first + threadIdx.x);
+        rec[k::kStepPos] = sees - 1;
+        rec[k::kStepNKv] = rec[k::kStepNBid] = sees;
+        rec[k::kStepWidth] = top_k;
+    }
     if (n <= top_k || blockIdx.x * kScoreCells >= n) return;   // (the same for the whole block)
     const size_t t = r0 + first;
     const float4* const q0 = reinterpret_cast<const float4*>(q + t * heads * kIdxDim);
@@ -514,12 +525,6 @@ __global__ void __launch_bounds__(kScoreCells) k_scores(const float* q, const fl
         for (int r = 0; r < R; ++r)
             if (r < rows) scores[(size_t) (first + r) * ld + c] = s[r];
     }
-}
-
-/// A float's bits in an order that sorts as the floats do
-__device__ __forceinline__ uint32_t order_key(float f) {
-    const uint32_t u = __float_as_uint(f);
-    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
 constexpr int kSelectThreads = 1024;
@@ -564,7 +569,7 @@ __device__ __forceinline__ void emit_picks(const float* row, int n, uint32_t pre
 #pragma unroll
         for (int i = 0; i < per; ++i) {
             if (c + i >= n) continue;
-            const uint32_t key = order_key(row[c + i]);
+            const uint32_t key = canonical_order_key(row[c + i]);
             flags[i] = key > prefix ? 1 : key == prefix ? tie : 0;
             count += flags[i];
         }
@@ -582,9 +587,9 @@ __device__ __forceinline__ void emit_picks(const float* row, int n, uint32_t pre
     }
 }
 
-/// Row t's top `k` scores among the cells it sees (rows that see no more: skipped), their cells in ascending order into
-/// sel[t][0..k): a radix select of the k-th largest score's bits, then the cells above it and, of those equal to it,
-/// the first ones.  A row a block.
+/// A chunk's selection: row t's top `k` scores among the cells it sees (rows that see no more: skipped), their cells in
+/// ascending order into sel[t][0..k): a radix select of the k-th largest score's bits, then the cells above it and, of
+/// those equal to it, the first ones.  A row a block.
 __global__ void __launch_bounds__(kSelectThreads) k_select(const float* scores, size_t ld, const int32_t* pos0, int k,
                                                            int r0, int32_t* sel) {
     __shared__ int hist[kRadix];
@@ -600,7 +605,7 @@ __global__ void __launch_bounds__(kSelectThreads) k_select(const float* scores, 
         for (int i = threadIdx.x; i < kRadix; i += blockDim.x) hist[i] = 0;
         __syncthreads();
         for (int c = threadIdx.x; c < n; c += blockDim.x) {
-            const uint32_t key = order_key(row[c]);
+            const uint32_t key = canonical_order_key(row[c]);
             if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & (kRadix - 1)], 1);
         }
         __syncthreads();

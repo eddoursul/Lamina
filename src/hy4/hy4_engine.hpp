@@ -45,6 +45,7 @@
 #include "lamina/kernels/gemm.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
+#include "lamina/kernels/qsa_select.hpp"
 #include "lamina/ngram/ple_reader.hpp"
 #include "lamina/platform/memory.hpp"
 #include "lamina/platform/units.hpp"
@@ -109,7 +110,7 @@ using lamina::core::soft;
 using lamina::core::stream_new;
 
 constexpr int kTail = 16;                      // the indexer's per-cell value / gate rows kept (four groups of 4)
-constexpr int kScoreBlocks = 128;              // the indexer scores' grid (a grid-stride loop over the groups)
+constexpr int kScoreBlocks = 256;              // a window's indexer scores' grid (every kScoreBlocks-th tile a block)
 constexpr float kEngramEps = 1.1920929e-07f;   // the reference's unset RMSNorm eps: FLT_EPSILON
 using lamina::kWeightPad;                      // zero bytes after each dense weight
 
@@ -175,7 +176,9 @@ struct Prompt;
 
 struct Engine {
     Model* m = nullptr;
-    int64_t ctx = 0;    // cells of the sparse layers' caches
+    int64_t ctx = 0;   // cells of the sparse layers' caches
+    /// a row of the indexer's scores: the cells' groups and one more, as topk_cells takes them
+    int64_t score_row() const { return ctx / m->g.idx_pool + 1; }
     int64_t ring = 0;   // cells of a window layer's ring
     cudaStream_t st = nullptr;
     std::unique_ptr<C::ExpertPool> pool;
@@ -199,7 +202,7 @@ struct Engine {
     uint8_t* eraw = nullptr;
     float *erows = nullptr, *ekv = nullptr, *evalid = nullptr;
     float *iq = nullptr, *ik = nullptr, *ivg = nullptr, *iw = nullptr, *scores = nullptr;
-    int32_t *cells_swa = nullptr, *n_swa = nullptr, *cells_sel = nullptr, *n_sel = nullptr;
+    int32_t *cells_swa = nullptr, *n_swa = nullptr, *cells_sel = nullptr, *n_sel = nullptr, *sel_steps = nullptr;
     float* logits = nullptr;
     int32_t *tok_d = nullptr, *pos_d = nullptr;
     // host (pinned; h_out and h_miss mapped: the next segment reads the CPU's rows through the mapping)
@@ -447,7 +450,7 @@ struct Engine {
     void join(cudaStream_t a, cudaStream_t b = nullptr);
     void mmvq(const Mat& w, const uint8_t* xq_, float* y_, int T, cudaStream_t s_);
     void mmvq(const Mat& w, const uint8_t* xq_, float* y_, int T);
-    unsigned blocks(int64_t n) const { return (unsigned) ((n + hy4k::kThreads - 1) / hy4k::kThreads); }
+    unsigned blocks(int64_t n, int per = hy4k::kThreads) const { return (unsigned) ((n + per - 1) / per); }
 
     // ---- a forward.  Its GPU work runs in segments between the CPU's parts: segment 0 is the embedding and the layers
     // up to the first MoE layer's routing; segment s > 0 the s-th MoE layer's end (the CPU's rows merged, the weighted
@@ -869,6 +872,7 @@ struct Prompt {
     bool sum_f16 = true;
     // a chunk of two sub-chunks or more in two halves overlapped (LAMINA_HY4_HALVES=0: its MoE in one piece)
     bool halves_on = true;
+    int32_t* sel_steps = nullptr;   // the scored rows' records for topk_cells
     int32_t *ids = nullptr, *cells = nullptr, *ncells = nullptr, *hids = nullptr, *hb = nullptr, *tok_d = nullptr,
             *pos_d = nullptr;
     int64_t hids_rows = 0;
@@ -938,7 +942,7 @@ struct Prompt {
     /// after a part (they come back empty, the mover fills them)
     void pass_end();
 
-    unsigned blocks(int64_t n) const { return (unsigned) ((n + hy4k::kThreads - 1) / hy4k::kThreads); }
+    unsigned blocks(int64_t n, int per = hy4k::kThreads) const { return (unsigned) ((n + per - 1) / per); }
     void dense(const Mat& w, const uint8_t* x, int T, float* out, int64_t rows = 0, size_t row0 = 0, int64_t ld = 0);
     void q8(const float* x, int64_t rows, int64_t cols, uint8_t* out, int type = GgmlType::Q8_0,
             const int32_t* map = nullptr, int64_t ld = 0);

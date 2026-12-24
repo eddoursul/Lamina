@@ -15,9 +15,9 @@
 #include "lamina/kernels/expert_groups.cuh"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/mrope.hpp"
-#include "lamina/kernels/order_key.cuh"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/q8_halves.cuh"
+#include "lamina/kernels/qsa.hpp"
 #include "lamina/kernels/route.cuh"
 #include "lamina/kernels/warp.cuh"
 
@@ -30,7 +30,6 @@
 namespace hy4k {
 using lamina::kernels::BlockQ8_1;
 using lamina::kernels::gated;
-using lamina::kernels::order_key;
 
 using lamina::kQ8_0Bytes;
 using lamina::kQ8_1Bytes;
@@ -896,137 +895,22 @@ __global__ void k_pool_rows(const float* tail, int n_tail, int dim, int pool, co
     }
 }
 
-/// The indexer's scores of row t over its visible groups 0 .. pos / pool when they outnumber `reach` (else none: the
-/// row attends every cell): s_g = sum_h w[t][h] relu(q[t][h] . k_g).  A warp a group, in a grid-stride loop over
-/// `gridDim.x` blocks of 8 warps (a fixed grid, for the graphs).
-__global__ void __launch_bounds__(kThreads) k_index_scores_pos(const float* q, const float* w, const float* pooled,
-                                                               const int32_t* pos, int pool, int reach, int heads,
-                                                               int dim, float* scores, int ld_scores) {
-    extern __shared__ float qs[];   // [heads][dim], then w [heads]
-    const int t = blockIdx.y;
-    const int vis = pos[t] / pool;
-    if (vis <= reach) return;
-    for (int i = threadIdx.x; i < heads * dim; i += blockDim.x) qs[i] = q[(size_t) t * heads * dim + i];
-    for (int i = threadIdx.x; i < heads; i += blockDim.x) qs[heads * dim + i] = w[(size_t) t * heads + i];
-    __syncthreads();
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    for (int gidx = blockIdx.x * kRowWarps + warp; gidx < vis; gidx += gridDim.x * kRowWarps) {
-        const float* kr = pooled + (size_t) gidx * dim;
-        float kv[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) kv[j] = lane + 32 * j < dim ? kr[lane + 32 * j] : 0.f;
-        float sc = 0.f;
-        for (int h = 0; h < heads; ++h) {
-            float d = 0.f;
-#pragma unroll
-            for (int j = 0; j < 4; ++j)
-                if (lane + 32 * j < dim) d += qs[h * dim + lane + 32 * j] * kv[j];
-            d = warp_sum(d);
-            sc += qs[heads * dim + h] * fmaxf(d, 0.f);
-        }
-        if (lane == 0) scores[(size_t) t * ld_scores + gidx] = sc;
-    }
-}
-
-/// A sparse layer's cells for row t (a block of 1024 per row): every position 0 .. p while its visible groups (pos /
-/// pool) are at most `reach`, else the cells of the `reach` top-scoring groups (a radix select over the scores' keys,
-/// ties by ascending group) in ascending group order, then its own group's cells up to itself.  cells [T][ld].
-constexpr int kSelectThreads = 1024;   // k_select_cells' block: a row's groups split over its threads
-__global__ void __launch_bounds__(kSelectThreads) k_select_cells(const float* scores, int ld_scores, const int32_t* pos,
-                                                                 int pool, int reach, int32_t* cells, int ld,
-                                                                 int32_t* n) {
-    __shared__ uint32_t hist[256];
-    __shared__ uint32_t s_prefix, s_mask, s_need;
-    __shared__ int s_counts[kSelectThreads];
-    const int t = blockIdx.x, tid = threadIdx.x, nt = blockDim.x;
-    const int p = pos[t], vis = p / pool;
-    int32_t* row = cells + (size_t) t * ld;
-    if (vis <= reach) {
-        for (int i = tid; i <= p; i += nt) row[i] = i;
-        if (tid == 0) n[t] = p + 1;
-        return;
-    }
-    const float* sc = scores + (size_t) t * ld_scores;
-    if (tid == 0) {
-        s_prefix = 0;
-        s_mask = 0;
-        s_need = (uint32_t) reach;
-    }
-    __syncthreads();
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        for (int i = tid; i < 256; i += nt) hist[i] = 0;
-        __syncthreads();
-        const uint32_t prefix = s_prefix, mask = s_mask;
-        for (int i = tid; i < vis; i += nt) {
-            const uint32_t k = order_key(sc[i]);
-            if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 0xFFu], 1u);
-        }
-        __syncthreads();
-        if (tid == 0) {
-            uint32_t need = s_need, acc = 0;
-            int b = 255;
-            for (; b > 0; --b) {
-                if (acc + hist[b] >= need) break;
-                acc += hist[b];
-            }
-            s_need = need - acc;   // of bin b, the largest still to take
-            s_prefix = prefix | ((uint32_t) b << shift);
-            s_mask = mask | (0xFFu << shift);
-        }
-        __syncthreads();
-    }
-    // the threshold key: every key above it, and the first s_need equal to it in group order; each thread a contiguous
-    // range of groups, so the order is the groups'
-    const uint32_t thr = s_prefix, need_eq = s_need;
-    const int per = (vis + nt - 1) / nt, a = min(vis, tid * per), b = min(vis, a + per);
-    int eq_n = 0;
-    for (int i = a; i < b; ++i) eq_n += order_key(sc[i]) == thr;
-    // the equal keys before each thread's range (an exclusive scan): the first need_eq of them in group order are taken
-    s_counts[tid] = eq_n;
-    __syncthreads();
-    if (tid == 0) {
-        int run = 0;
-        for (int i = 0; i < nt; ++i) {
-            const int v = s_counts[i];
-            s_counts[i] = run;
-            run += v;
-        }
-    }
-    __syncthreads();
-    // the picks in group order: thread i's above-threshold groups and its share of the equal ones; their positions in
-    // `row` follow from the counts of the picks before them, which the two scans give per kind but not interleaved:
-    // the picks are written per thread in its order, then the list is ascending as a whole because a later thread's
-    // groups are all larger - so a pick's slot is (its thread's picks before it) + (picks of earlier threads)
-    __shared__ int s_picked[kSelectThreads];
-    int my_eq_base = s_counts[tid];
-    int mine = 0;
-    for (int i = a; i < b; ++i) {
-        const uint32_t k = order_key(sc[i]);
-        if (k > thr || (k == thr && (uint32_t) (my_eq_base++) < need_eq)) ++mine;
-    }
-    s_picked[tid] = mine;
-    __syncthreads();
-    if (tid == 0) {
-        int run = 0;
-        for (int i = 0; i < nt; ++i) {
-            const int v = s_picked[i];
-            s_picked[i] = run;
-            run += v;
-        }
-    }
-    __syncthreads();
-    int slot = s_picked[tid];
-    my_eq_base = s_counts[tid];
-    for (int i = a; i < b; ++i) {
-        const uint32_t k = order_key(sc[i]);
-        if (k > thr || (k == thr && (uint32_t) (my_eq_base++) < need_eq)) {
-            for (int c = 0; c < pool; ++c) row[slot * pool + c] = i * pool + c;
-            ++slot;
-        }
-    }
-    const int tail0 = vis * pool;
-    for (int i = tid; i <= p - tail0; i += nt) row[reach * pool + i] = tail0 + i;
-    if (tid == 0) n[t] = reach * pool + (p - tail0 + 1);
+/// The rows' step records for lamina::kernels::topk_cells, the cells a sparse layer attends: row t's positions 0 .. p
+/// while its visible groups (p / pool) are at most `reach`, else the `reach` top-scoring groups' cells and its own
+/// group's up to itself, whose score is above every other.  n [T]: how many.  A thread a row.
+__global__ void k_select_steps(const int32_t* pos, int T, int pool, int reach, float* scores, int ld, int32_t* steps,
+                               int32_t* n) {
+    namespace k = lamina::kernels;
+    const int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= T) return;
+    const int p = pos[t], vis = p / pool, width = reach * pool + p + 1 - vis * pool;
+    int32_t* rec = steps + (size_t) t * k::kStepCount;
+    rec[k::kStepPos] = p;
+    rec[k::kStepNKv] = p + 1;
+    rec[k::kStepNBid] = vis;
+    rec[k::kStepWidth] = width;
+    n[t] = min(p + 1, width);
+    scores[(size_t) t * ld + vis] = INFINITY;
 }
 
 // ------------------------------------------------------------------------------------------------ the MTP block

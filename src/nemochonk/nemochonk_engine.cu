@@ -10,6 +10,7 @@
 #include "lamina/kernels/expert_groups.cuh"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/launch.hpp"
+#include "lamina/kernels/qsa_select.hpp"
 #include "lamina/kernels/ram_experts.hpp"
 #include "lamina/kernels/route.cuh"
 #include "lamina/kernels/verify_kernels.hpp"
@@ -84,20 +85,22 @@ void Engine::attention(const Layer& L, const AttnCells& c, const int32_t* p0, in
         quant(xln, N, T);
         mm(L.iq, iq, T);
         const float wscale = 1.0f / std::sqrt((float) (g.idx_dim * IH));
+        const bool window = T <= kMaxT;
         for (int r0 = 0; r0 < T; r0 += score_rows) {
             const int nr = std::min(score_rows, T - r0);
             const auto score = [&](auto rows) {
                 constexpr int R = decltype(rows)::value;
                 nck::k_scores<R><<<dim3(score_blocks, (nr + R - 1) / R), nck::kScoreCells, 0, st>>>(
-                    iq, iw, IH, c.ik, p0, K, r0, nr, wscale, scores, (size_t) ctx);
+                    iq, iw, IH, c.ik, p0, K, r0, nr, wscale, scores, (size_t) ctx, window ? steps : nullptr);
             };
             if (nr == 1) score(std::integral_constant<int, 1>{});
             else if (nr == 2) score(std::integral_constant<int, 2>{});
             else if (nr <= 4) score(std::integral_constant<int, 4>{});
             else score(std::integral_constant<int, nck::kScoreRows>{});
-            nck::k_select<<<nr, nck::kSelectThreads, 0, st>>>(scores, (size_t) ctx, p0, K, r0, sel);
+            if (window) K::topk_cells(scores, steps, nr, ctx, K, 1, sel, st, true);
+            else nck::k_select<<<nr, nck::kSelectThreads, 0, st>>>(scores, (size_t) ctx, p0, K, r0, sel);
         }
-        check("k_scores / k_select");
+        check("the cells' selection");
     }
     // a window's rows split over blocks of kAttnPer cells (their partials combined), as many as the most cells a row
     // attends take (the position's own: empty); a short chunk's over the blocks a full window has, a long one's a

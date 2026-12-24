@@ -44,7 +44,8 @@ struct TempDir {
 /// after it (blk.1): the kernels' widths, everything else small.
 struct Dims {
     uint64_t embd = 256, q_lora = 32, kv_lora = 512, k_head = 256, v_head = 32, n_rot = 64, heads = 32;
-    uint64_t idx_heads = 16, idx_dim = 128, hc = 4, experts = 4, top_k = 2, eng_dim = 16, vocab = 8, mtp = 0;
+    uint64_t idx_heads = 16, idx_dim = 128, idx_pool = 4, idx_tail = 1, hc = 4, experts = 4, top_k = 2, eng_dim = 16,
+             vocab = 8, mtp = 0;
     uint64_t exp_width = 32;                      // the routed experts' latent and hidden
     uint32_t exp_type = lamina::GgmlType::BF16;   // and their type
 };
@@ -70,7 +71,8 @@ std::vector<fixture::Kv> metadata(const Dims& d) {
                           u32(p + "attention.indexer.head_count", d.idx_heads),
                           u32(p + "attention.indexer.key_length", d.idx_dim),
                           u32(p + "attention.indexer.top_k", 8),
-                          u32(p + "attention.indexer.kpool", 4),
+                          u32(p + "attention.indexer.kpool", d.idx_pool),
+                          u32(p + "attention.indexer.kpool_select_tail", d.idx_tail),
                           u32(p + "hyper_connection.count", d.hc),
                           f32(p + "hyper_connection.epsilon", 1e-6f),
                           f32(p + "hyper_connection.magnitude", 2.0f),
@@ -183,6 +185,8 @@ int main() {
         {"query heads of 128 values", [](Dims& d) { d.k_head = 128; }, "query head"},
         {"an indexer of 8 heads", [](Dims& d) { d.idx_heads = 8; }, "indexer"},
         {"an indexer of 96-value keys", [](Dims& d) { d.idx_dim = 96; }, "indexer"},
+        {"an indexer over 2 cells a key", [](Dims& d) { d.idx_pool = 2; }, "indexer"},
+        {"an indexer without the query's own cells", [](Dims& d) { d.idx_tail = 0; }, "indexer"},
         {"48 heads (not whole groups of 32)", [](Dims& d) { d.heads = 48; }, "heads"},
         {"8 hyper-connection streams", [](Dims& d) { d.hc = 8; }, "hyper-connection"},
         {"1,056 experts", [](Dims& d) { d.experts = 1056; }, "experts"},

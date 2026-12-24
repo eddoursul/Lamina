@@ -1,6 +1,7 @@
 // NemoChonk's indexer against integer dot products and a stable sort. Scores are exactly representable.  Its query's
 // layer norm against FP64, for a window's rows and a chunk's.
 #include "../../src/nemochonk/nemochonk_kernels.cuh"
+#include "lamina/kernels/qsa_select.hpp"
 #include "parity.hpp"
 
 #include <algorithm>
@@ -50,9 +51,9 @@ template <int R> bool scores(int heads, int nr) {
     for (auto& x : keys) x = __float2half(sample());
     DevBuf<float> query(q), weights(w), out((size_t) nr * cells);
     DevBuf<__half> key(keys);
-    DevBuf<int32_t> pos(std::vector<int32_t>{pos0});
+    DevBuf<int32_t> pos(std::vector<int32_t>{pos0}), steps((size_t) nr * lamina::kernels::kStepCount);
     nck::k_scores<R><<<dim3(2, (nr + R - 1) / R), nck::kScoreCells>>>(query.p, weights.p, heads, key.p, pos.p, top_k, 1,
-                                                                      nr, 1.f, out.p, cells);
+                                                                      nr, 1.f, out.p, cells, steps.p);
     check(cudaGetLastError(), "k_scores");
     const auto got = out.get();
     for (int r = 0; r < nr; ++r)
@@ -87,12 +88,24 @@ bool picks(int n, int k, int bins) {
     DevBuf<int32_t> pos(std::vector<int32_t>{n - 1}), out(k);
     nck::k_select<<<1, nck::kSelectThreads>>>(input.p, n, pos.p, k, 0, out.p);
     check(cudaGetLastError(), "k_select");
-    const auto got = out.get();
-    for (int i = 0; i < k; ++i) {
-        if (got[i] == expected[i]) continue;
-        std::fprintf(stderr, "%d cells, k=%d, %d bins: pick %d is %d, expected %d\n", n, k, bins, i, got[i],
-                     expected[i]);
-        return false;
+    const auto same = [&](const char* what) {
+        const auto got = out.get();
+        for (int i = 0; i < k; ++i) {
+            if (got[i] == expected[i]) continue;
+            std::fprintf(stderr, "%s, %d cells, k=%d, %d bins: pick %d is %d, expected %d\n", what, n, k, bins, i,
+                         got[i], expected[i]);
+            return false;
+        }
+        return true;
+    };
+    if (!same("k_select")) return false;
+    // a window's, over several blocks
+    DevBuf<int32_t> steps(std::vector<int32_t>{n - 1, n, n, k});
+    for (bool beside_waits : {false, true}) {
+        out.put(std::vector<int32_t>(k, -1));
+        lamina::kernels::topk_cells(input.p, steps.p, 1, n, k, 1, out.p, nullptr, beside_waits);
+        check(cudaGetLastError(), "topk_cells");
+        if (!same("topk_cells")) return false;
     }
     return true;
 }

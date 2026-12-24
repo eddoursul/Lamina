@@ -265,12 +265,12 @@ constexpr int kIdxPad = 136;   // a key row in shared memory, halves (272 bytes)
 
 /// The indexer's scores of the rows r0 + r (r < R) whose visible groups (pos / pool) outnumber `reach`: scores[r][g] =
 /// sum_h w[t][h] relu(q[t][h] . k_g) for g below pos / pool (the others are not written).  A warp a row (its 16 heads
-/// one m-tile, the queries as halves in registers); the block's 8 rows over blockIdx.y's share of the groups, `per`
-/// of them, in tiles of 64 keys (halves in shared memory).  Grid (ceil(R / 8), shares), block 256.
+/// one m-tile, the queries as halves in registers); the block's 8 rows over every gridDim.y-th tile of 64 keys (halves
+/// in shared memory) from blockIdx.y on.  Grid (ceil(R / 8), any share of the tiles), block 256.
 __global__ void __launch_bounds__(hy4k::kThreads)
 k_index_scores_mma(const float* __restrict__ q, const float* __restrict__ w, const float* __restrict__ pooled,
-                   const int32_t* __restrict__ pos, int pool, int reach, int r0, int R, int per,
-                   float* __restrict__ scores, int ld) {
+                   const int32_t* __restrict__ pos, int pool, int reach, int r0, int R, float* __restrict__ scores,
+                   int ld) {
     __shared__ __align__(16) __half ks[kIdxTile * kIdxPad];
     __shared__ int s_vis[hy4k::kRowWarps];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, tig = lane & 3, g8 = lane >> 2;
@@ -283,8 +283,8 @@ k_index_scores_mma(const float* __restrict__ q, const float* __restrict__ w, con
     int bmax = 0;
 #pragma unroll
     for (int i = 0; i < 8; ++i) bmax = max(bmax, s_vis[i]);
-    const int g0 = blockIdx.y * per, g1 = min(g0 + per, bmax);
-    if (g0 >= g1) return;   // the block's every row: uniform
+    const int g0 = blockIdx.y * kIdxTile;
+    if (g0 >= bmax) return;   // the block's every row: uniform
     unsigned qa[kIdxDim / 16][4];
     const float* qt = q + (size_t) t * kIdxHeads * kIdxDim;
 #pragma unroll
@@ -304,12 +304,12 @@ k_index_scores_mma(const float* __restrict__ q, const float* __restrict__ w, con
         }
     }
     const float wA = need ? w[(size_t) t * kIdxHeads + g8] : 0.f, wB = need ? w[(size_t) t * kIdxHeads + g8 + 8] : 0.f;
-    for (int gb = g0; gb < g1; gb += kIdxTile) {
+    for (int gb = g0; gb < bmax; gb += gridDim.y * kIdxTile) {
         __syncthreads();   // the last tile is read
         for (int i = threadIdx.x; i < kIdxTile * (kIdxDim / 4); i += blockDim.x) {
             const int gr = i / (kIdxDim / 4), c4 = i % (kIdxDim / 4), g = gb + gr;
-            const float4 v = g < g1 ? *reinterpret_cast<const float4*>(pooled + (size_t) g * kIdxDim + 4 * c4)
-                                    : make_float4(0.f, 0.f, 0.f, 0.f);
+            const float4 v = g < bmax ? *reinterpret_cast<const float4*>(pooled + (size_t) g * kIdxDim + 4 * c4)
+                                      : make_float4(0.f, 0.f, 0.f, 0.f);
             *reinterpret_cast<uint2*>(ks + gr * kIdxPad + 4 * c4) = make_uint2(h2(v.x, v.y), h2(v.z, v.w));
         }
         __syncthreads();
