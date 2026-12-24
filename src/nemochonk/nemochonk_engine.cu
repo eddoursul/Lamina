@@ -49,7 +49,8 @@ int Engine::score_grid(int64_t cells) {
     int dev = 0, sms = 0, per_sm = 0;
     CK(cudaGetDevice(&dev));
     CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, nck::k_scores<nck::kScoreRows>, nck::kScoreCells, 0));
+    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, nck::k_scores<nck::kScoreMTiles, nck::kNanoHeads>,
+                                                     nck::kThreads, 0));
     return (int) std::clamp<int64_t>(nck::blocks(cells, nck::kScoreCells), 1, (int64_t) sms * std::max(1, per_sm));
 }
 
@@ -88,15 +89,12 @@ void Engine::attention(const Layer& L, const AttnCells& c, const int32_t* p0, in
         const bool window = T <= kMaxT;
         for (int r0 = 0; r0 < T; r0 += score_rows) {
             const int nr = std::min(score_rows, T - r0);
-            const auto score = [&](auto rows) {
-                constexpr int R = decltype(rows)::value;
-                nck::k_scores<R><<<dim3(score_blocks, (nr + R - 1) / R), nck::kScoreCells, 0, st>>>(
-                    iq, iw, IH, c.ik, p0, K, r0, nr, wscale, scores, (size_t) ctx, window ? steps : nullptr);
-            };
-            if (nr == 1) score(std::integral_constant<int, 1>{});
-            else if (nr == 2) score(std::integral_constant<int, 2>{});
-            else if (nr <= 4) score(std::integral_constant<int, 4>{});
-            else score(std::integral_constant<int, nck::kScoreRows>{});
+            nck::with_score_tiles(nr, IH, [&](auto tiles, auto places) {
+                constexpr int M = decltype(tiles)::value, P = decltype(places)::value;
+                nck::k_scores<M, P>
+                    <<<dim3(score_blocks, nck::blocks(nr, nck::kScoreRows<M, P>)), nck::kThreads, 0, st>>>(
+                        iq, iw, IH, c.ik, p0, K, r0, nr, wscale, scores, (size_t) ctx, window ? steps : nullptr);
+            });
             if (window) K::topk_cells(scores, steps, nr, ctx, K, 1, sel, st, true);
             else nck::k_select<<<nr, nck::kSelectThreads, 0, st>>>(scores, (size_t) ctx, p0, K, r0, sel);
         }

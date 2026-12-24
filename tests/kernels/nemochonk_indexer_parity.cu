@@ -38,8 +38,8 @@ bool layer_norm(int n, int T) {
     return false;
 }
 
-/// `nr` rows from the second of nr + 1 on, R a block, each over the cells it sees
-template <int R> bool scores(int heads, int nr) {
+/// `nr` rows from the second of nr + 1 on, each over the cells it sees
+bool scores(int heads, int nr) {
     constexpr int cells = 2300, top_k = 2048, dim = nck::kIdxDim;
     const int rows = nr + 1, pos0 = cells - rows;
     std::mt19937 rng(31);
@@ -52,8 +52,11 @@ template <int R> bool scores(int heads, int nr) {
     DevBuf<float> query(q), weights(w), out((size_t) nr * cells);
     DevBuf<__half> key(keys);
     DevBuf<int32_t> pos(std::vector<int32_t>{pos0}), steps((size_t) nr * lamina::kernels::kStepCount);
-    nck::k_scores<R><<<dim3(2, (nr + R - 1) / R), nck::kScoreCells>>>(query.p, weights.p, heads, key.p, pos.p, top_k, 1,
-                                                                      nr, 1.f, out.p, cells, steps.p);
+    nck::with_score_tiles(nr, heads, [&](auto tiles, auto places) {
+        constexpr int M = decltype(tiles)::value, H = decltype(places)::value;
+        nck::k_scores<M, H><<<dim3(5, nck::blocks(nr, nck::kScoreRows<M, H>)), nck::kThreads>>>(
+            query.p, weights.p, heads, key.p, pos.p, top_k, 1, nr, 1.f, out.p, cells, steps.p);
+    });
     check(cudaGetLastError(), "k_scores");
     const auto got = out.get();
     for (int r = 0; r < nr; ++r)
@@ -67,8 +70,8 @@ template <int R> bool scores(int heads, int nr) {
             }
             const float score = got[(size_t) r * cells + c];
             if (score == expected) continue;
-            std::fprintf(stderr, "%d heads, row %d of %d, %d a block, cell %d: score %g, expected %g\n", heads, r, nr,
-                         R, c, score, expected);
+            std::fprintf(stderr, "%d heads, row %d of %d, cell %d: score %g, expected %g\n", heads, r, nr, c, score,
+                         expected);
             return false;
         }
     return true;
@@ -115,10 +118,9 @@ bool picks(int n, int k, int bins) {
 int main() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
-    for (int heads : {1, 4, 8})
-        if (!scores<1>(heads, 1) || !scores<2>(heads, 2) || !scores<4>(heads, 3) ||
-            !scores<nck::kScoreRows>(heads, 8) || !scores<nck::kScoreRows>(heads, 21))
-            return 1;
+    for (int heads : {1, 3, 4, 5, 8})
+        for (int nr : {1, 3, 4, 8, 13, 21, 64, 75})
+            if (!scores(heads, nr)) return 1;
     for (int n : {256, 1000, 3072, 3328})
         for (int T : {1, 3, 200})
             if (!layer_norm(n, T)) return 1;

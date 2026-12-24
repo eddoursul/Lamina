@@ -17,11 +17,15 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <type_traits>
 
 namespace nck {
 
 using namespace lamina::nemochonk::sizes;
 using lamina::kernels::canonical_order_key;
+using lamina::kernels::h2;
+using lamina::kernels::ldsm4;
+using lamina::kernels::mma16816;
 using lamina::kernels::relu2_soft;
 using lamina::kernels::sigmoid_fast;
 using lamina::kernels::silu_fast;
@@ -452,56 +456,33 @@ __global__ void __launch_bounds__(kIdxDim) k_put_cells(const float* k, const flo
 /// The cells row t sees: [0, pos0 + t]
 __device__ __forceinline__ int seen(const int32_t* pos0, int t) { return *pos0 + t + 1; }
 
-constexpr int kScoreCells = 256;   // k_scores' cells a block (a thread each)
-constexpr int kScoreRows = 8;      // ... and rows, at most
-constexpr int kNanoHeads = 4;      // Mistral 5 Nano's indexer
+constexpr int kScoreCells = 64;   // k_scores' cells a tile
+constexpr int kScoreSlots = 16;   // ... and query heads an m-tile
+constexpr int kScoreMTiles = 8;   // ... and m-tiles a block, at most: a warp each
+constexpr int kNanoHeads = 4;     // Mistral 5 Nano's indexer
 
-/// The scores of the R rows whose queries lie in `qs` (`heads` of kIdxDim values a row) at one key: sum_h relu(q[h] .
-/// key) ws[h], the products summed in pairs of dimensions, whatever R is.  (A lane a key: eight dimensions a load.)
-template <int R>
-__device__ __forceinline__ void index_scores(const __half* key, const float4* qs, const float ws[][kIdxHeadsMax],
-                                             int heads, float (&s)[R]) {
-    constexpr int kLoad = sizeof(uint4) / sizeof(__half), kQuads = kIdxDim / 4;
-    float acc[R][kIdxHeadsMax] = {};
-    for (int d = 0; d < kIdxDim; d += kLoad) {
-        const uint4 pack = *reinterpret_cast<const uint4*>(key + d);
-        float2 kv[kLoad / 2];
-#pragma unroll
-        for (int j = 0; j < kLoad / 2; ++j) kv[j] = __half22float2(reinterpret_cast<const __half2*>(&pack)[j]);
-#pragma unroll
-        for (int r = 0; r < R; ++r)
-#pragma unroll
-            for (int h = 0; h < kIdxHeadsMax; ++h) {
-                if (h >= heads) continue;
-#pragma unroll
-                for (int j = 0; j < kLoad / 4; ++j) {
-                    const float4 q = qs[(r * heads + h) * kQuads + d / 4 + j];
-                    acc[r][h] += q.x * kv[2 * j].x + q.y * kv[2 * j].y;
-                    acc[r][h] += q.z * kv[2 * j + 1].x + q.w * kv[2 * j + 1].y;
-                }
-            }
-    }
-#pragma unroll
-    for (int r = 0; r < R; ++r) {
-        s[r] = 0.f;
-#pragma unroll
-        for (int h = 0; h < kIdxHeadsMax; ++h)
-            if (h < heads) s[r] += fmaxf(acc[r][h], 0.f) * ws[r][h];
-    }
-}
+/// The rows k_scores' block takes with M m-tiles of rows of H heads
+template <int M, int H> constexpr int kScoreRows = M * (kScoreSlots / H);
 
 /// The indexer's scores of rows [r0, r0 + nr) over the cells each sees: sum_h relu(q[t][h] . key[c]) w[t][h] wscale
-/// (llama.cpp's lightning indexer, its weights scaled first), row t's in scores[t - r0].  A block takes R rows, so the
-/// keys are read once for them; one whose rows see no more than `top_k` cells ends (they attend every cell).  Grid
-/// (blocks a row, each taking every gridDim.x-th tile of 256 cells; ceil(nr / R)): its size the context's, not the
-/// position's (a graph's launch).  `steps` (null: none): each row's record for lamina::kernels::topk_cells.
-template <int R>
-__global__ void __launch_bounds__(kScoreCells) k_scores(const float* q, const float* w, int heads, const __half* keys,
-                                                        const int32_t* pos0, int top_k, int r0, int nr, float wscale,
-                                                        float* scores, size_t ld, int32_t* steps) {
-    __shared__ float4 qs[R * kIdxHeadsMax * kIdxDim / 4];
-    __shared__ float ws[R][kIdxHeadsMax];
-    const int first = blockIdx.y * R, rows = min(R, nr - first), n = seen(pos0, r0 + first + rows - 1);
+/// (llama.cpp's lightning indexer, its weights scaled first), row t's in scores[t - r0], the dots on the tensor cores
+/// (queries and keys as halves, FP32 sums).  `heads` a row, at most H: 4 or 8, the heads' places in an m-tile.  A block
+/// takes kScoreRows<M, H> rows over every gridDim.x-th tile of kScoreCells cells, a warp one of its M m-tiles and
+/// M / kScoreMTiles of a tile's cells; the tile after is loaded into registers meanwhile.  One whose rows see no more
+/// than `top_k` cells ends (they attend every cell).  Grid (blocks a row, ceil(nr / rows)): its size the context's, not
+/// the position's (a graph's launch).  `steps` (null: none): each row's record for lamina::kernels::topk_cells.
+template <int M, int H>
+__global__ void __launch_bounds__(kThreads) k_scores(const float* q, const float* w, int heads, const __half* keys,
+                                                     const int32_t* pos0, int top_k, int r0, int nr, float wscale,
+                                                     float* scores, size_t ld, int32_t* steps) {
+    static_assert(H == kNanoHeads || H == kIdxHeadsMax, "the heads' sum: two or three exchanges");
+    constexpr int kPad = kIdxDim + 8;   // a key's row in shared memory: ldmatrix's eight rows on distinct banks
+    constexpr int kPieces = kIdxDim / 8, kPer = kScoreCells * kPieces / kThreads;   // 16-byte pieces a key; a thread's
+    constexpr int kTiles = kScoreCells / 8 * M / kScoreMTiles;                      // a warp's n-tiles of 8 cells
+    constexpr int kSteps = kIdxDim / 16;                                            // the tensor cores' steps of k
+    __shared__ __align__(16) __half ks[kScoreCells * kPad];
+    const int first = blockIdx.y * kScoreRows<M, H>, rows = min(kScoreRows<M, H>, nr - first),
+              n = seen(pos0, r0 + first + rows - 1);
     if (steps && blockIdx.x == 0 && threadIdx.x < rows) {
         namespace k = lamina::kernels;
         int32_t* rec = steps + (size_t) (first + threadIdx.x) * k::kStepCount;
@@ -511,20 +492,86 @@ __global__ void __launch_bounds__(kScoreCells) k_scores(const float* q, const fl
         rec[k::kStepWidth] = top_k;
     }
     if (n <= top_k || blockIdx.x * kScoreCells >= n) return;   // (the same for the whole block)
-    const size_t t = r0 + first;
-    const float4* const q0 = reinterpret_cast<const float4*>(q + t * heads * kIdxDim);
-    for (int i = threadIdx.x; i < rows * heads * kIdxDim / 4; i += blockDim.x) qs[i] = q0[i];
-    for (int i = threadIdx.x; i < rows * heads; i += blockDim.x) ws[i / heads][i % heads] = w[t * heads + i] * wscale;
-    __syncthreads();
-    for (int c = blockIdx.x * kScoreCells + threadIdx.x; c < n; c += gridDim.x * kScoreCells) {
-        const __half* key = keys + (size_t) c * kIdxDim;
-        float s[R];
-        if (heads == kNanoHeads) index_scores<R>(key, qs, ws, kNanoHeads, s);
-        else index_scores<R>(key, qs, ws, heads, s);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, pair = lane & 3, slot = lane >> 2;
+    const int row0 = first + warp % M * (kScoreSlots / H);   // the warp's first row
+    // the m-tile's slot s: head s % H of row s / H (none: zeros)
+    const auto at = [&](int s) { return (size_t) (r0 + row0 + s / H) * heads + s % H; };
+    const auto held = [&](int s) { return row0 + s / H < nr && s % H < heads; };
+    const auto halves = [&](int s, int d) {
+        if (!held(s)) return 0u;
+        const float2 v = *reinterpret_cast<const float2*>(q + at(s) * kIdxDim + d);
+        return h2(v.x, v.y);
+    };
+    const float wa = held(slot) ? w[at(slot)] * wscale : 0.f, wb = held(slot + 8) ? w[at(slot + 8)] * wscale : 0.f;
+    unsigned qa[kSteps][4];
 #pragma unroll
-        for (int r = 0; r < R; ++r)
-            if (r < rows) scores[(size_t) (first + r) * ld + c] = s[r];
+    for (int k = 0; k < kSteps; ++k) {
+        const int d = 16 * k + 2 * pair;
+        qa[k][0] = halves(slot, d);
+        qa[k][1] = halves(slot + 8, d);
+        qa[k][2] = halves(slot, d + 8);
+        qa[k][3] = halves(slot + 8, d + 8);
     }
+    uint4 next[kPer];
+    const auto fetch = [&](int c0) {
+#pragma unroll
+        for (int j = 0; j < kPer; ++j) {
+            const int i = threadIdx.x + kThreads * j, c = c0 + i / kPieces;
+            next[j] = c < n ? reinterpret_cast<const uint4*>(keys + (size_t) c * kIdxDim)[i % kPieces]
+                            : make_uint4(0, 0, 0, 0);
+        }
+    };
+    // a lane's score of an n-tile: the sum over an m-tile's heads halves the rows, then the cells, at each exchange
+    const bool low = lane & 4, odd = lane & 8;
+    const int row = row0 + (low ? kScoreSlots / H / 2 : 0) + (H == kNanoHeads ? lane >> 4 : 0);
+    const bool stores = row < nr && (H == kNanoHeads || lane < 16);
+    const int step = gridDim.x * kScoreCells;
+    fetch(blockIdx.x * kScoreCells);
+    for (int c0 = blockIdx.x * kScoreCells; c0 < n; c0 += step) {
+        __syncthreads();   // (the last tile is read)
+#pragma unroll
+        for (int j = 0; j < kPer; ++j) {
+            const int i = threadIdx.x + kThreads * j;
+            *reinterpret_cast<uint4*>(ks + i / kPieces * kPad + i % kPieces * 8) = next[j];
+        }
+        __syncthreads();
+        if (c0 + step < n) fetch(c0 + step);
+        if (row0 >= nr) continue;
+#pragma unroll 1
+        for (int b = warp / M * kTiles; b < (warp / M + 1) * kTiles; ++b) {
+            float c[4] = {0.f, 0.f, 0.f, 0.f};
+            const __half* key = ks + (b * 8 + (lane & 7)) * kPad + (lane >> 3) * 8;
+#pragma unroll
+            for (int k = 0; k < kSteps; k += 2) {
+                unsigned kb[4];
+                ldsm4(kb, key + k * 16);
+                mma16816(c, qa[k], kb[0], kb[1]);
+                mma16816(c, qa[k + 1], kb[2], kb[3]);
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) c[j] = fmaxf(c[j], 0.f) * (j < 2 ? wa : wb);
+            const float even = (low ? c[2] : c[0]) + __shfl_xor_sync(kFull, low ? c[0] : c[2], 4);
+            const float uneven = (low ? c[3] : c[1]) + __shfl_xor_sync(kFull, low ? c[1] : c[3], 4);
+            float s = (odd ? uneven : even) + __shfl_xor_sync(kFull, odd ? even : uneven, 8);
+            if constexpr (H == kIdxHeadsMax) s += __shfl_xor_sync(kFull, s, 16);
+            const int cell = c0 + b * 8 + 2 * pair + odd;
+            if (stores && cell < n) scores[(size_t) row * ld + cell] = s;
+        }
+    }
+}
+
+/// k_scores' instance for `nr` rows of `heads` heads, fn(M, H as integral constants): the fewest m-tiles a block that
+/// hold a window's rows, whose warps then share a tile's cells, and all of them for a chunk's
+template <class Fn> void with_score_tiles(int nr, int heads, Fn fn) {
+    const auto tiles = [&](auto places) {
+        constexpr int H = decltype(places)::value;
+        if (nr <= kScoreRows<1, H>) fn(std::integral_constant<int, 1>{}, places);
+        else if (nr <= kScoreRows<2, H>) fn(std::integral_constant<int, 2>{}, places);
+        else if (nr <= kScoreRows<4, H>) fn(std::integral_constant<int, 4>{}, places);
+        else fn(std::integral_constant<int, kScoreMTiles>{}, places);
+    };
+    if (heads <= kNanoHeads) tiles(std::integral_constant<int, kNanoHeads>{});
+    else tiles(std::integral_constant<int, kIdxHeadsMax>{});
 }
 
 constexpr int kSelectThreads = 1024;
