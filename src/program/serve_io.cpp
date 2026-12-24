@@ -16,6 +16,9 @@ namespace lamina::program {
 namespace {
 
 ServeIo stdio_io() {
+    // Synchronized, std::cin reads through C's stdin: a reader blocked for the next line holds that stream's lock,
+    // which glibc's exit() waits for, and QUIT ended the process only once its input was closed
+    std::ios::sync_with_stdio(false);
     ServeIo io;
     io.read_line = [](std::string& line) { return static_cast<bool>(std::getline(std::cin, line)); };
     io.write = [](std::string_view text) {
