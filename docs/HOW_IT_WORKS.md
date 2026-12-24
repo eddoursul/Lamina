@@ -151,7 +151,8 @@ With a second tier, `--prompt-split L,M` makes it three stages, that tier's GPU 
 14-21% faster again at 64K-128K tokens for the smaller file, nothing for the larger); `--prompt-split-from N` sends a
 part of N tokens or more that fits one chunk through the stages in two halves; `--prompt-tiers 2` has that tier
 compute the experts it holds in prompts, where they otherwise stream to the first. Each is off unless a config sets
-it, for the same reason.
+it, for the same reason. Hy4-flash takes `--prompt-split L` too, for prompt parts of 40,960 tokens or more: the tier's
+expert slots lend the memory of the second stage while such a part is read.
 
 ## The context
 

@@ -59,12 +59,14 @@ struct Bench {
     }
 };
 
-/// The started chunk's rows, the T tokens that end `seq`: every module's as engram_ids() names them
-bool chunk_right(Bench& b, EngramReads& reads, const std::vector<int32_t>& seq, int T) {
+/// The started chunk's rows, the T tokens that end `seq`: modules [lo, hi)'s (all by default) as engram_ids() names
+/// them
+bool chunk_right(Bench& b, EngramReads& reads, const std::vector<int32_t>& seq, int T, size_t lo = 0,
+                 size_t hi = SIZE_MAX) {
     const size_t modules = b.g.eng_layers.size(), heads = (size_t) b.g.eng_heads();
     std::vector<uint32_t> ids(modules * heads);
     bool ok = true;
-    for (size_t e = 0; e < modules; ++e) {
+    for (size_t e = lo; e < std::min(hi, modules); ++e) {
         std::string err;
         const uint8_t* rows = reads.rows((int) e, err);
         if (rows == nullptr) {
@@ -103,7 +105,7 @@ void prompts(const std::string& path) {
         const int T = (int) std::min<size_t>(kChunk, text.size() - at);
         const size_t end = at + (size_t) T;
         seq.assign(text.begin(), text.begin() + (ptrdiff_t) end);
-        reads.start(seq, T);
+        reads.start(seq, T, (int64_t) seq.size() - T);
         if (end < text.size()) reads.follow(text.data() + end, (int) std::min<size_t>(kChunk, text.size() - end));
         ok = ok && chunk_right(b, reads, seq, T);
     }
@@ -114,7 +116,7 @@ void prompts(const std::string& path) {
     seq.clear();
     for (int i = 0; i < 6; ++i) {
         seq.push_back(text[(size_t) i]);
-        reads.start(seq, 1);
+        reads.start(seq, 1, (int64_t) seq.size() - 1);
         reads.follow(text.data() + i + 1, 1);
         ok = ok && chunk_right(b, reads, seq, 1);
     }
@@ -122,13 +124,43 @@ void prompts(const std::string& path) {
 
     // the same tokens at another position (the start of a context), then other tokens than the ones named
     seq.assign(text.begin() + 6, text.begin() + 7);
-    reads.start(seq, 1);
+    reads.start(seq, 1, (int64_t) seq.size() - 1);
     check(chunk_right(b, reads, seq, 1), "a chunk at another position than the named one has its rows");
     reads.follow(text.data(), kChunk);
     seq = tokens(kChunk, 2);
-    reads.start(seq, kChunk);
+    reads.start(seq, kChunk, (int64_t) seq.size() - kChunk);
     check(chunk_right(b, reads, seq, kChunk), "a chunk of other tokens than the named one has its rows");
     reads.follow(text.data(), kChunk);   // left unread: the destructor ends its reads
+}
+
+/// A prompt in two stages: each reads its layers' modules, the later one from its tokens and the few before them that
+/// the hash reads; then one stage reads them all again
+void stages(const std::string& path) {
+    Bench b(path);
+    const int modules = (int) b.g.eng_layers.size(), split = modules / 2;
+    std::vector<uint8_t> raw((size_t) (modules - split) * EngramReads::module_bytes(b.g, kChunk));
+    EngramReads first(b.g, b.reader, kChunk, b.raw.data()), later(b.g, b.reader, kChunk, raw.data());
+    first.modules(0, split);
+    later.modules(split, modules);
+    const std::vector<int32_t> text = tokens(3 * kChunk, 5);
+    bool ok = true;
+    for (int at = 0; at < 3 * kChunk; at += kChunk) {
+        const std::vector<int32_t> seq(text.begin(), text.begin() + at + kChunk);
+        const std::vector<int32_t> end(text.begin() + std::max<int64_t>(0, at - (b.g.ngram - 1)),
+                                       text.begin() + at + kChunk);
+        first.start(seq, kChunk, at);
+        later.start(end, kChunk, at);
+        if (at < 2 * kChunk) {
+            first.follow(text.data() + at + kChunk, kChunk);
+            later.follow(text.data() + at + kChunk, kChunk);
+        }
+        ok = ok && chunk_right(b, first, seq, kChunk, 0, (size_t) split) &&
+             chunk_right(b, later, seq, kChunk, (size_t) split);
+    }
+    check(ok, "two stages read their modules' rows");
+    first.modules(0, modules);
+    first.start(text, kChunk, 2 * kChunk);
+    check(chunk_right(b, first, text, kChunk), "every module's rows again after a prompt in stages");
 }
 
 /// While a module's rows are in use (its idle not returned) the chunk after may not take their place
@@ -137,7 +169,7 @@ void waits_for_idle(const std::string& path) {
     EngramReads reads(b.g, b.reader, kChunk, b.raw.data());
     const std::vector<int32_t> text = tokens(2 * kChunk, 3);
     std::vector<int32_t> seq(text.begin(), text.begin() + kChunk);
-    reads.start(seq, kChunk);
+    reads.start(seq, kChunk, (int64_t) seq.size() - kChunk);
     reads.follow(text.data() + kChunk, kChunk);
     std::atomic<bool> release{false};
     std::string err;
@@ -155,7 +187,7 @@ void waits_for_idle(const std::string& path) {
         check(reads.rows(e, err) != nullptr, "the later modules' rows are read");
         reads.done(e, [] {});
     }
-    reads.start(text, kChunk);
+    reads.start(text, kChunk, (int64_t) text.size() - kChunk);
     check(chunk_right(b, reads, text, kChunk), "the chunk after has its rows");
 }
 
@@ -164,7 +196,7 @@ void closed_reader() {
     lamina::ngram::PleReader reader;
     std::vector<uint8_t> raw(g.eng_layers.size() * EngramReads::module_bytes(g, kChunk));
     EngramReads reads(g, reader, kChunk, raw.data());
-    reads.start(tokens(kChunk, 4), kChunk);
+    reads.start(tokens(kChunk, 4), kChunk, 0);
     std::string err;
     check(reads.rows(0, err) == nullptr && !err.empty(), "a table that cannot be read is reported");
 }
@@ -176,6 +208,7 @@ int main() {
     const std::string path = (dir / "table.bin").string();
     make_table(path);
     prompts(path);
+    stages(path);
     waits_for_idle(path);
     closed_reader();
     std::error_code ec;

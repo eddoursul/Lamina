@@ -1184,7 +1184,7 @@ if(LAMINA_ENABLE_CUDA)
   # Hy4-flash (GGUF architecture hy_v4_flash), in fast math as llama.cpp's PR (the reference)
   lamina_engine_path(HY4 lamina_hy4 lamina-hy4 src/hy4/hy4_main.cpp FAST_MATH
                      SOURCES src/hy4/hy4_engine.cu src/hy4/hy4_engine.cpp src/hy4/hy4_slots.cpp src/hy4/hy4_serve.cpp
-                             src/hy4/hy4_load.cpp src/hy4/hy4_dfly_file.cpp src/hy4/engram_reads.cpp
+                             src/hy4/hy4_load.cpp src/hy4/hy4_dfly_file.cpp src/hy4/engram_reads.cpp src/hy4/hy4_stage.cpp
                      LIBS lamina_core lamina_kernels lamina_kernels_cpu lamina_serve_io lamina_spec lamina_engine
                           lamina_mmq lamina_safetensors nlohmann)
 

@@ -204,6 +204,7 @@ bool load(const std::string& path, Model& m, int threads, double pin_gib, bool w
         Layer& y = mtp ? m.mtp : m.layers[(size_t) l];
         const std::string p = "blk." + std::to_string(l) + ".";
         y.il = (int) l;
+        y.weights0 = m.weights.next();
         y.swa = g.swa[(size_t) l];
         y.has_idx = g.has_indexer(l);
         y.mtp = mtp;
@@ -269,6 +270,7 @@ bool load(const std::string& path, Model& m, int threads, double pin_gib, bool w
             y.s_up = L.mat(p + "ffn_up_shexp.weight");
             y.s_down = L.mat(p + "ffn_down_shexp.weight");
         }
+        y.weights1 = m.weights.next();
     }
     if (!lamina::core::upload_parallel(L.jobs, "Hy4-flash's dense weights", err)) return false;
     CK(cudaDeviceSynchronize());

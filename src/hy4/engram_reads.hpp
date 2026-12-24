@@ -35,9 +35,14 @@ public:
 
     static size_t module_bytes(const Geometry& g, int rows);
 
-    /// The chunk of the T tokens that end `seq`: its reads begin, or have since follow() named it.  The chunk before
-    /// must have had done() for every module.
-    void start(const std::vector<int32_t>& seq, int T);
+    /// The modules [lo, hi) alone from the next chunk on (at first all), module lo's rows at `raw`: a stage of a prompt
+    /// reads its layers'.  A chunk named or started before is given up.
+    void modules(int lo, int hi);
+
+    /// The chunk of the T tokens that end `seq`, at position p0 of the text (`seq` may leave out all of it that the
+    /// hash does not read): its reads begin, or have since follow() named it.  The chunk before must have had done()
+    /// for every module.
+    void start(const std::vector<int32_t>& seq, int T, int64_t p0);
     /// The chunk that comes next, T tokens after the started one.  A chunk other than it may still be started.
     void follow(const int32_t* toks, int T);
     /// Module e's rows of the started chunk, [T][eng_heads()][eng_dim] bytes, once they are read; null after a read
@@ -52,22 +57,23 @@ private:
         std::vector<int32_t> toks;   // the tokens the hash reads: up to ngram - 1 before the chunk, then its own
         int before = 0;              // of them before it
         int64_t p0 = 0;
-        std::vector<lamina::ngram::PleReader::Ticket> tickets;   // the modules' issued so far
+        std::vector<lamina::ngram::PleReader::Ticket> tickets;   // the modules' issued so far, from the first read
         size_t collected = 0;
         bool dropped = false, ended = false;   // (ended: no ticket comes any more)
 
         int rows() const { return (int) toks.size() - before; }
     };
-    std::shared_ptr<Chunk> chunk_of(const std::vector<int32_t>& seq, int T) const;
+    std::shared_ptr<Chunk> chunk_of(const std::vector<int32_t>& seq, int T, int64_t p0) const;
     void drop(std::shared_ptr<Chunk>& c);
     void issue_loop();
     void issue(Chunk& c, std::unique_lock<std::mutex>& lk);
-    uint8_t* place(size_t e) const { return raw_ + e * module_bytes(g_, rows_); }
+    uint8_t* place(size_t e) const { return raw_ + (e - lo_) * module_bytes(g_, rows_); }
 
     const Geometry& g_;
     lamina::ngram::PleReader& reader_;
     const int rows_;
     uint8_t* const raw_;
+    size_t lo_ = 0, hi_;          // the modules read
     std::vector<uint32_t> ids_;   // the issuing thread's
     std::mutex mu_;
     std::condition_variable cv_;

@@ -126,11 +126,12 @@ const std::vector<OptionHelp>& engine_options() {
          "Flash-Next with a tier: in prompt chunks of 8K tokens or more the first tier also computes the likeliest "
          "share F (0-1) of each layer's experts the main GPU holds (default 0)"},
         {"--prompt-split", "L[,M]", S,
-         "Flash-Next: pipeline long prompts across tiers from layer L, or across three stages with L,M (default 0: "
-         "off). Uses pinned RAM and temporarily borrows tier cache VRAM"},
+         "Flash-Next and Hy4-flash: pipeline long prompts across tiers from layer L; Flash-Next also across three "
+         "stages with L,M (default 0: off). Uses pinned RAM and temporarily borrows tier cache VRAM"},
         {"--prompt-split-from", "N", S,
          "Flash-Next with --prompt-split: a prompt part of N tokens or more that fits one chunk is read as two halves "
-         "through the stages (default 0: in one chunk)"},
+         "through the stages (default 0: in one chunk). Hy4-flash: the shortest part read in two stages (default "
+         "40960)"},
         {"--prompt-tiers", "N", S,
          "Flash-Next: number of tiers that compute their own experts during prompts (default 1)"},
         {"--no-prefill-borrow", "", S,

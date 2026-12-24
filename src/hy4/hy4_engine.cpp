@@ -2,6 +2,7 @@
 // (hy4_slots.cpp): its buffers, caches and their growth, the state the conversation cache keeps, a forward's host
 // part and the CPU's experts, the drafters' host part; the prompt path's plans and buffers.
 #include "hy4_engine.hpp"
+#include "hy4_stage.hpp"
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/poll_wait.hpp"
 #include "lamina/core/state_copy.hpp"
@@ -31,6 +32,7 @@ CopyQueue::~CopyQueue() {
 
 void Engine::dump_route(int32_t kind, int32_t layer, int32_t rows, const int32_t* ids_) {
     if (!route_dump) return;
+    const std::lock_guard<std::mutex> lk(route_mu);
     const int32_t hdr[3] = {kind, layer, rows};
     std::fwrite(hdr, 4, 3, route_dump);
     if (rows > 0) std::fwrite(ids_, 4, (size_t) rows * (size_t) m->g.top_k, route_dump);
@@ -347,6 +349,11 @@ int Engine::dfly_slot(int il) const {
 
 Engine::~Engine() {   // (the ranges free their own chunks with the model)
     if (route_dump) std::fclose(route_dump);
+    for (Gpu& gp : gpus)
+        if (gp.spare) {
+            const lamina::core::OnDevice ds(gp.dev);
+            gp.spare->release_all();
+        }
     spare.release_all();
 }
 
@@ -374,7 +381,7 @@ void Engine::ensure(int64_t cells) {
     const int64_t free_chunks = fr > kReserve ? (int64_t) ((fr - kReserve) / G) : 0;
     if ((int64_t) spare.size() + free_chunks < need) {
         settle(true);   // no copy in flight into a slot that moves or goes
-        shrink_main(need - (int64_t) spare.size() - free_chunks);
+        shrink_slots(0, need - (int64_t) spare.size() - free_chunks);
     }
     auto take = [&] { return spare.take(); };
     for (Layer& l : cl) {
@@ -389,19 +396,28 @@ void Engine::ensure(int64_t cells) {
     kv_mapped = target;
 }
 
-void Engine::shrink_main(int64_t chunks) {
-    if (gpus.empty() || gpus[0].S <= 0) {
+namespace {
+/// Layer l's slots' range on GPU gi, null where they cannot lend
+lamina::core::VmmRange* slot_vm(const Layer& l, int gi) {
+    return l.held.size() > (size_t) gi ? l.held[(size_t) gi].vm.get() : nullptr;
+}
+}   // namespace
+
+void Engine::shrink_slots(int gi, int64_t chunks) {
+    if (gpus.empty() || gpus[(size_t) gi].S <= 0) {
         std::fprintf(stderr, "lamina: no VRAM left for the context\n");
         throw Fatal{1};
     }
     const uint64_t G = lamina::core::vmm_granularity();
-    int S = gpus[0].S;
+    Gpu& gp = gpus[(size_t) gi];
+    const lamina::core::OnDevice ds(gp.dev, gi > 0);
+    int S = gp.S;
     auto freed = [&](int s2) {   // chunks past s2 slots in every layer
         int64_t n = 0;
         for (const Layer& l : m->layers)
-            if (l.slot_vm)
-                for (int64_t c = (int64_t) (((uint64_t) s2 * l.stride + G - 1) / G); c < l.slot_vm->chunks(); ++c)
-                    n += l.slot_vm->mapped(c) ? 1 : 0;
+            if (const auto* vm = slot_vm(l, gi))
+                for (int64_t c = (int64_t) (((uint64_t) s2 * l.stride + G - 1) / G); c < vm->chunks(); ++c)
+                    n += vm->mapped(c) ? 1 : 0;
         return n;
     };
     int s2 = S;
@@ -412,8 +428,8 @@ void Engine::shrink_main(int64_t chunks) {
     }
     int moved = 0, gone = 0;
     for (Layer& l : m->layers) {
-        if (l.dense || l.held.empty() || !l.slot_vm) continue;
-        SlotSet& sl = l.held[0];
+        if (slot_vm(l, gi) == nullptr) continue;
+        SlotSet& sl = l.held[(size_t) gi];
         std::vector<int32_t> res;   // the residents, most used first
         for (int k = 0; k < sl.n; ++k)
             if (sl.slot_expert[(size_t) k] >= 0) res.push_back(sl.slot_expert[(size_t) k]);
@@ -437,7 +453,7 @@ void Engine::shrink_main(int64_t chunks) {
                     ++gone;
                 }
                 CK(cudaMemcpyAsync(sl.slots + (size_t) h * l.stride, sl.slots + (size_t) k * l.stride, l.fmt.bytes,
-                                   cudaMemcpyDeviceToDevice, st));
+                                   cudaMemcpyDeviceToDevice, gp.st));
                 sl.slot_expert[(size_t) h] = e;
                 sl.slot_of[(size_t) e] = h;
                 ++moved;
@@ -449,132 +465,141 @@ void Engine::shrink_main(int64_t chunks) {
         }
         sl.n = s2;
         sl.slot_expert.resize((size_t) s2);
-        upload_table(l, 0);
+        upload_table(l, gi);
     }
-    CK(cudaStreamSynchronize(st));
+    CK(cudaStreamSynchronize(gp.st));
     for (Layer& l : m->layers)
-        if (l.slot_vm)
-            spare.unmap_from(*l.slot_vm, (int64_t) (((uint64_t) s2 * l.stride + G - 1) / G), l.slot_vm->chunks());
-    gpus[0].S = s2;
+        if (auto* vm = slot_vm(l, gi))
+            spare_of(gi).unmap_from(*vm, (int64_t) (((uint64_t) s2 * l.stride + G - 1) / G), vm->chunks());
+    gp.S = s2;
     std::fprintf(stderr,
-                 "lamina: the context takes the main GPU's expert slots %d -> %d a layer (%d experts moved "
+                 "lamina: the context takes %s expert slots %d -> %d a layer (%d experts moved "
                  "down, %d gone)\n",
-                 S, s2, moved, gone);
+                 whose(gi).c_str(), S, s2, moved, gone);
 }
 
 int Engine::lent_layers() const {
     int n = 0;
-    for (const Layer& l : m->layers) n += l.slot_vm ? 1 : 0;
+    for (const Layer& l : m->layers) n += slot_vm(l, 0) != nullptr ? 1 : 0;
     return n;
 }
 
-bool Engine::lend_chunks(int64_t n) {
-    if (!elastic) return false;
-    if ((int64_t) spare.size() >= n) return true;
+bool Engine::lend_chunks(int gi, int64_t n) {
+    if (!elastic || gpus.empty() || (gi > 0 && !gpus[(size_t) gi].spare)) return false;
+    Gpu& gp = gpus[(size_t) gi];
+    const lamina::core::OnDevice ds(gp.dev, gi > 0);
+    const lamina::core::VmmPool& pool_ = spare_of(gi);
+    if ((int64_t) pool_.size() >= n) return true;
     const uint64_t G = lamina::core::vmm_granularity();
     size_t fr = 0, tot = 0;
     CK(lamina::core::device_mem_info(&fr, &tot));
-    const int64_t free_chunks = fr > kReserve ? (int64_t) ((fr - kReserve) / G) : 0;
-    const int64_t short_by = n - (int64_t) spare.size() - free_chunks;
+    const size_t keep = reserve_of(gi);
+    const int64_t free_chunks = fr > keep ? (int64_t) ((fr - keep) / G) : 0;
+    const int64_t short_by = n - (int64_t) pool_.size() - free_chunks;
     if (short_by <= 0) return true;
-    if (gpus.empty() || gpus[0].S <= 0) return false;
+    if (gp.S <= 0) return false;
     {   // the slots' chunks past their first quarter at most (a smaller card keeps some of its slots, or declines)
         int64_t can = 0;
         for (const Layer& l : m->layers)
-            if (l.slot_vm)
-                for (int64_t c = (int64_t) (((uint64_t) (gpus[0].S / 4) * l.stride + G - 1) / G);
-                     c < l.slot_vm->chunks(); ++c)
-                    can += l.slot_vm->mapped(c) ? 1 : 0;
+            if (const auto* vm = slot_vm(l, gi))
+                for (int64_t c = (int64_t) (((uint64_t) (gp.S / 4) * l.stride + G - 1) / G); c < vm->chunks(); ++c)
+                    can += vm->mapped(c) ? 1 : 0;
         if (short_by > can) return false;
     }
-    CK(cudaStreamSynchronize(st));
-    settle(true);                             // no copy in flight into a slot that moves or goes
-    lent_from.assign(m->layers.size(), {});   // the residents, for queue_restore
+    CK(cudaStreamSynchronize(gp.st));
+    settle(true);                                // no copy in flight into a slot that moves or goes
+    gp.lent_from.assign(m->layers.size(), {});   // the residents, for queue_restore
     for (size_t li = 0; li < m->layers.size(); ++li) {
         const Layer& l = m->layers[li];
         if (l.dense || l.held.empty()) continue;
-        for (const int32_t e : l.held[0].slot_expert)
-            if (e >= 0) lent_from[li].push_back(e);
+        for (const int32_t e : l.held[(size_t) gi].slot_expert)
+            if (e >= 0) gp.lent_from[li].push_back(e);
     }
-    shrink_main(short_by);
+    shrink_slots(gi, short_by);
     return true;
 }
 
-int Engine::queue_restore() {
-    restore.clear();
-    restore_next = 0;
-    for (size_t li = 0; li < lent_from.size() && li < m->layers.size(); ++li) {
+int Engine::queue_restore(int gi) {
+    Gpu& gp = gpus[(size_t) gi];
+    gp.restore.clear();
+    gp.restore_next = 0;
+    for (size_t li = 0; li < gp.lent_from.size() && li < m->layers.size(); ++li) {
         Layer& l = m->layers[li];
-        if (lent_from[li].empty() || l.held.empty()) continue;
+        if (gp.lent_from[li].empty() || l.held.empty()) continue;
         std::vector<int32_t> back;
-        for (const int32_t e : lent_from[li]) {
+        for (const int32_t e : gp.lent_from[li]) {
             bool held = l.moving[(size_t) e] != 0;
             for (const SlotSet& hs : l.held) held = held || (hs.n > 0 && hs.slot_of[(size_t) e] >= 0);
             if (!held) back.push_back(e);
         }
         std::stable_sort(back.begin(), back.end(),
                          [&](int32_t a, int32_t b) { return l.use[(size_t) a] > l.use[(size_t) b]; });
-        const SlotSet& s0 = l.held[0];
+        const SlotSet& hs = l.held[(size_t) gi];
         size_t bi = 0;
-        for (int k = 0; k < s0.n && bi < back.size(); ++k)
-            if (s0.slot_expert[(size_t) k] == -1) restore.push_back({1e9f, (int) li, 0, k, back[bi++], -1});
+        for (int k = 0; k < hs.n && bi < back.size(); ++k)
+            if (hs.slot_expert[(size_t) k] == -1) gp.restore.push_back({1e9f, (int) li, gi, k, back[bi++], -1});
     }
-    lent_from.clear();
-    const int n = (int) restore.size();
+    gp.lent_from.clear();
+    const int n = (int) gp.restore.size();
     pump();
     if (!adapt) drain();
     return n;
 }
 
-int64_t Engine::slot_chunks_lacking(int n) const {
+int64_t Engine::slot_chunks_lacking(int gi, int n) const {
     const uint64_t G = lamina::core::vmm_granularity();
     int64_t k = 0;
     for (const Layer& l : m->layers)
-        if (l.slot_vm) {
+        if (const auto* vm = slot_vm(l, gi)) {
             const int64_t hi = (int64_t) (((uint64_t) n * l.stride + G - 1) / G);
-            for (int64_t c = 0; c < std::min(hi, l.slot_vm->chunks()); ++c) k += l.slot_vm->mapped(c) ? 0 : 1;
+            for (int64_t c = 0; c < std::min(hi, vm->chunks()); ++c) k += vm->mapped(c) ? 0 : 1;
         }
     return k;
 }
 
-void Engine::grow_slots(int s2) {
-    const int S = gpus[0].S;
+void Engine::grow_slots(int gi, int s2) {
+    Gpu& gp = gpus[(size_t) gi];
+    const lamina::core::OnDevice ds(gp.dev, gi > 0);
+    const int S = gp.S;
     const uint64_t G = lamina::core::vmm_granularity();
-    auto take = [&] { return spare.take(); };
+    auto take = [&] { return spare_of(gi).take(); };
     for (Layer& l : m->layers) {
-        if (!l.slot_vm) continue;
+        auto* vm = slot_vm(l, gi);
+        if (vm == nullptr) continue;
         const int64_t hi = (int64_t) (((uint64_t) s2 * l.stride + G - 1) / G);
-        if (!l.slot_vm->map_range(0, hi, take)) {
-            std::fprintf(stderr, "lamina: the main GPU's slots could not grow back past %d\n", S);
+        if (!vm->map_range(0, hi, take)) {
+            std::fprintf(stderr, "lamina: %s slots could not grow back past %d\n", whose(gi).c_str(), S);
             return;
         }
     }
     for (Layer& l : m->layers) {
-        if (!l.slot_vm) continue;
-        l.held[0].n = s2;
-        l.held[0].slot_expert.resize((size_t) s2, -1);
+        if (slot_vm(l, gi) == nullptr) continue;
+        l.held[(size_t) gi].n = s2;
+        l.held[(size_t) gi].slot_expert.resize((size_t) s2, -1);
     }
-    gpus[0].S = s2;
-    std::fprintf(stderr, "lamina: the main GPU's expert slots back %d -> %d a layer\n", S, s2);
+    gp.S = s2;
+    std::fprintf(stderr, "lamina: %s expert slots back %d -> %d a layer\n", whose(gi).c_str(), S, s2);
 }
 
-void Engine::slots_back() {
-    const int top = s_max + (base_lent ? lend_slots : 0);
-    if (!elastic || gpus.empty() || gpus[0].S >= top) return;
+void Engine::slots_back(int gi) {
+    if (!elastic || gpus.empty()) return;
+    Gpu& gp = gpus[(size_t) gi];
+    const int top = gp.s_max + (gi == 0 && base_lent ? lend_slots : 0);
+    if (gp.S >= top) return;
+    const lamina::core::OnDevice ds(gp.dev, gi > 0);
     size_t fr = 0, tot = 0;
     CK(lamina::core::device_mem_info(&fr, &tot));
-    const int64_t avail = spare.room(fr, kReserve);
-    const int S = gpus[0].S;
-    int s2 = S;
-    while (s2 < top && slot_chunks_lacking(s2 + 1) <= avail) ++s2;
-    if (s2 > S) grow_slots(s2);
+    const int64_t avail = spare_of(gi).room(fr, reserve_of(gi));
+    int s2 = gp.S;
+    while (s2 < top && slot_chunks_lacking(gi, s2 + 1) <= avail) ++s2;
+    if (s2 > gp.S) grow_slots(gi, s2);
 }
 
 void Engine::relax() {
     if (!elastic || gpus.empty()) return;
     const uint64_t G = lamina::core::vmm_granularity();
     const int64_t target = std::min<int64_t>(ctx, (pos() + 2 * kKvStep + kKvStep - 1) / kKvStep * kKvStep);
-    if (kv_mapped <= target || gpus[0].S >= s_max) return;
+    if (kv_mapped <= target || gpus[0].S >= gpus[0].s_max) return;
     {
         const lamina::core::WarmUp::Pause wp(&warm);
         CK(cudaDeviceSynchronize());
@@ -590,8 +615,8 @@ void Engine::relax() {
     // the slots back while the spare chunks cover a whole slot more in every layer
     const int S = gpus[0].S;
     int s2 = S;
-    while (s2 < s_max && slot_chunks_lacking(s2 + 1) <= (int64_t) spare.size()) ++s2;
-    if (s2 > S) grow_slots(s2);
+    while (s2 < gpus[0].s_max && slot_chunks_lacking(0, s2 + 1) <= (int64_t) spare.size()) ++s2;
+    if (s2 > S) grow_slots(0, s2);
     spare.release_all();
 }
 
@@ -1050,50 +1075,60 @@ int Engine::feed(const int32_t* toks, int64_t n, const std::function<bool(int64_
         const bool chunks = prompt != nullptr && n - done >= chunk_min;
         if (chunks && base_lent) prompt->base_take();
         const int64_t seg = chunks ? n - done : std::min<int64_t>(n - done, (p / snap_every + 1) * snap_every - p);
+        const bool staged = chunks && stage != nullptr && stage->begin(seg);
         const bool passes = chunks && pass_cap > chunk_cap && seg >= 2 * chunk_cap && prompt->pass_begin();
-        const int64_t step = passes   ? pass_cap
-                             : chunks ? chunk_cap
-                                      : kMaxT,
-                      pieces = (seg + step - 1) / step, size = (seg + pieces - 1) / pieces;
-        struct PassEnd {   // the pass's buffers back however the part ends
+        int64_t step = passes ? pass_cap : chunks ? chunk_cap : kMaxT;
+        if (staged) step = std::min(step, (seg + Stage::kPieces - 1) / Stage::kPieces);
+        const int64_t pieces = (seg + step - 1) / step, size = (seg + pieces - 1) / pieces;
+        struct PartEnd {   // the part's buffers back however it ends
+            Stage* s;
             Prompt* p;
-            ~PassEnd() {
+            ~PartEnd() {
+                if (s) s->end();
                 if (p) p->pass_end();
             }
-        } pass_end{passes ? prompt : nullptr};
-        for (int64_t sd = 0; sd < seg;) {
-            const int T = (int) std::min<int64_t>(size, seg - sd);
-            settle(false);
-            if (moves_waiting()) {   // the slots it empties idle first: the last piece's work done
+        } part_end{staged ? stage : nullptr, passes ? prompt : nullptr};
+        bool stopped = false;
+        int T = 0;
+        for (int64_t sd = 0; sd < seg && !stopped; sd += T) {
+            T = (int) std::min<int64_t>(size, seg - sd);
+            if (!staged) settle(false);
+            if (!staged && moves_waiting()) {   // the slots it empties idle first: the last piece's work done
                 CK(cudaStreamSynchronize(st));
                 pump();
             }
+            const int64_t p0 = pos();
+            const bool more = done + sd + T < n;
             if (chunks) {
-                const int64_t p0 = pos();
-                chunk_snaps.clear();
+                std::vector<int64_t> at;
                 if (snaps) {
-                    for (int64_t mk = (p0 / snap_every + 1) * snap_every; mk < p0 + T; mk += snap_every)
-                        chunk_snaps.push_back(mk);
+                    // (in two stages a chunk's end is a snapshot too: the state there is never on one GPU)
+                    const int64_t past = p0 + T + (staged && more ? 1 : 0);
+                    for (int64_t mk = (p0 / snap_every + 1) * snap_every; mk < past; mk += snap_every) at.push_back(mk);
                     for (const int64_t w : snaps->wanted)
-                        if (w > p0 && w < p0 + T && w % snap_every != 0) chunk_snaps.push_back(w);
-                    std::sort(chunk_snaps.begin(), chunk_snaps.end());
+                        if (w > p0 && w < past && w % snap_every != 0) at.push_back(w);
+                    std::sort(at.begin(), at.end());
                 }
-                prompt->run(toks + done + sd, T, (int) std::min<int64_t>(size, seg - sd - T), snaps);
-                chunk_snaps.clear();
-                for (const auto& [at, buf] : inside) snaps->take(at, buf);   // (in order)
-                inside.clear();
+                std::vector<Mark> marks = prompt->marks_for(std::move(at), snaps);
+                prompt->run(toks + done + sd, T, (int) std::min<int64_t>(size, seg - sd - T), marks);
+                if (staged) marks = stage->landed(false);
+                for (const Mark& k : marks) snaps->take(k.at, k.host);   // (in order)
                 // the piece ends at a multiple, or where a wanted one is
-                if (snaps && (pos() % snap_every == 0 || snaps->wants(pos())) && done + sd + T < n)
+                if (snaps && !staged && (pos() % snap_every == 0 || snaps->wants(pos())) && more)
                     snaps->take(pos(), nullptr);
             } else {
-                const int64_t p0 = pos();
                 forward(toks + done + sd, T);
                 if (drafts_on && m->has_mtp) mtp_catch_up(toks + done + sd, T, p0);
             }
-            sd += T;
             last = chunks ? 0 : T - 1;
-            if (on && !on(done + sd) && done + sd < n) return -1;
+            stopped = on && !on(done + sd + T) && more;
         }
+        if (staged) {   // (stopped too: what both stages have read is the state)
+            for (const Mark& k : stage->landed(true)) snaps->take(k.at, k.host);
+            stage->finish();
+            if (!stopped) prompt->head(prompt->X, T, pos() - T);
+        }
+        if (stopped) return -1;
         done += seg;
         if (snaps && !chunks && pos() % snap_every == 0 && done < n) snaps->take(pos(), nullptr);
     }
@@ -1104,44 +1139,57 @@ void Engine::maybe_lend(int64_t produced) {
     if (lend_after > 0 && !base_lent && produced >= lend_after && prompt) prompt->base_give();
 }
 
+int64_t LentRange::chunks() const {
+    const uint64_t G = lamina::core::vmm_granularity();
+    uint64_t total = 0;
+    for (const auto& [pp, z] : plan) total += z;
+    return (int64_t) ((total + G - 1) / G);
+}
+
+bool LentRange::make() {
+    vm = std::make_unique<lamina::core::VmmRange>();
+    if (!vm->reserve((uint64_t) std::max<int64_t>(chunks(), 1) * lamina::core::vmm_granularity())) {
+        vm.reset();
+        return false;
+    }
+    size_t at = 0;
+    for (const auto& [pp, z] : plan) {
+        *pp = vm->base() + at;
+        at += z;
+    }
+    return true;
+}
+
 void Prompt::base_commit() {
     if (!lend_base) return;
-    size_t total = 0;
-    for (const auto& [pp, z] : lend_plan) total += z;
-    base_vm = std::make_unique<lamina::core::VmmRange>();
-    if (!base_vm->reserve(total) ||
-        !base_vm->map_range(0, base_vm->chunks(), [] { return (lamina::core::VmmChunk) 0; })) {
+    LentRange& r = ranges[0];
+    if (!r.make() || !r.vm->map_range(0, r.chunks(), [] { return (lamina::core::VmmChunk) 0; })) {
         std::fprintf(stderr, "lamina: the prompt path's buffers could not be mapped\n");
         throw Fatal{1};
     }
-    size_t at = 0;
-    for (const auto& [pp, z] : lend_plan) {
-        *pp = base_vm->base() + at;
-        at += z;
-    }
-    E.lend_bytes = (size_t) base_vm->chunks() * lamina::core::vmm_granularity();
+    E.lend_bytes = (size_t) r.chunks() * lamina::core::vmm_granularity();
 }
 
 void Prompt::base_give() {
-    if (!base_vm || !base_mapped) return;
+    if (!lend_base || !base_mapped) return;
     CK(cudaStreamSynchronize(st));
-    E.spare.unmap_from(*base_vm, 0, base_vm->chunks());
+    E.spare.unmap_from(*ranges[0].vm, 0, ranges[0].chunks());
     base_mapped = false;
     E.base_lent = true;
-    E.slots_back();
+    E.slots_back(0);
     if (E.adapt) E.plan_moves(512, false);   // the new slots filled by the ranking now, not 32 copies per 128 tokens
 }
 
 void Prompt::base_take() {
-    if (!base_vm || base_mapped) return;
-    const int64_t n = base_vm->chunks();
+    if (!lend_base || base_mapped) return;
+    const int64_t n = ranges[0].chunks();
     E.base_lent = false;
-    if (!E.lend_chunks(n)) {
+    if (!E.lend_chunks(0, n)) {
         std::fprintf(stderr, "lamina: the prompt path's buffers could not be taken back from the slots\n");
         throw Fatal{1};
     }
     auto take = [&] { return E.spare.take(); };
-    if (!base_vm->map_range(0, n, take)) {
+    if (!ranges[0].vm->map_range(0, n, take)) {
         std::fprintf(stderr, "lamina: the prompt path's buffers could not be mapped again\n");
         throw Fatal{1};
     }
@@ -1151,7 +1199,7 @@ void Prompt::base_take() {
 void Prompt::mark(int k) {
     if (!trace) return;
     for (const MoeDev& d : devs) {
-        lamina::core::OnDevice ds(d.dev, d.gi > 0);
+        lamina::core::OnDevice ds(d.dev, d.gi != own);
         CK(cudaDeviceSynchronize());
     }
     ph[k] += ms_since(ph_t);
@@ -1162,6 +1210,8 @@ bool Prompt::init(int rows, const std::vector<int>& tier_devs, int pass_rows) {
     if (const char* v = std::getenv("LAMINA_HY4_SUM_F16")) sum_f16 = std::atoi(v) != 0;
     if (const char* v = std::getenv("LAMINA_HY4_HALVES")) halves_on = std::atoi(v) != 0;
     lend_base = E.lend_after > 0 && E.elastic;
+    ranges.resize(1);
+    all_layers();
     cap = std::max(kMaxT + 1, rows);
     pass = std::max(cap, pass_rows);
     if (!products_fit()) return false;
@@ -1173,8 +1223,11 @@ bool Prompt::init(int rows, const std::vector<int>& tier_devs, int pass_rows) {
     make_buffers();
     if (!snapshot_layout()) return false;
     base_commit();
-    make_devs(tier_devs);
+    std::vector<int> all{main_dev};
+    all.insert(all.end(), tier_devs.begin(), tier_devs.end());
+    make_devs(all);
     const double best = place_streamer();
+    staging_buffers();
     attention_smem();
     base = take();
     rows_now = cap;
@@ -1194,6 +1247,105 @@ bool Prompt::init(int rows, const std::vector<int>& tier_devs, int pass_rows) {
                  devs.size() > 1 ? (" (" + std::to_string((int) best) + " GB/s from pinned memory)").c_str() : "");
     ok = true;
     return true;
+}
+
+namespace {
+/// Every pointer of layer l to its weights moved by `by` bytes
+void move_weights(Layer& l, ptrdiff_t by) {
+    const auto mv = [by](auto*& p) {
+        using T = std::remove_reference_t<decltype(p)>;
+        if (p != nullptr) p = reinterpret_cast<T>(reinterpret_cast<const uint8_t*>(p) + by);
+    };
+    for (Mat* w : {&l.q_a, &l.q_b,  &l.kv_a,   &l.k_b,  &l.v_b,    &l.wo,     &l.gate, &l.iq_b,   &l.ik,   &l.icv,
+                   &l.icg, &l.e_kv, &l.f_gate, &l.f_up, &l.f_down, &l.r_down, &l.r_up, &l.s_gate, &l.s_up, &l.s_down})
+        mv(w->d);
+    for (const float** w :
+         {&l.attn_norm, &l.sinks,     &l.q_a_norm, &l.kv_a_norm, &l.post_attn, &l.ffn_norm, &l.post_ffw, &l.hca_fn,
+          &l.hca_base,  &l.hca_scale, &l.hcf_fn,   &l.hcf_base,  &l.hcf_scale, &l.ik_norm,  &l.ape,      &l.ipool_norm,
+          &l.iproj,     &l.e_kv_b,    &l.e_gate,   &l.e_lnorm,   &l.e_gamma,   &l.e_hcs,    &l.router,   &l.bias})
+        mv(*w);
+}
+
+}   // namespace
+
+void Prompt::all_layers() {
+    e0 = 0;
+    e1 = (int) m->g.eng_layers.size();
+    ls.clear();
+    for (Layer& l : m->layers) ls.push_back(&l);
+    if (reads) reads->modules(e0, e1);
+}
+
+bool Prompt::init_stage(const Prompt& first, int card, size_t l0, const std::vector<int>& tier_devs) {
+    const Geometry& g = m->g;
+    own = card;
+    cap = first.cap;
+    pass = first.pass;
+    sum_f16 = first.sum_f16;
+    halves_on = first.halves_on;
+    streamer = first.streamer;
+    main_dev = first.main_dev;
+    ranges.resize(1 + tier_devs.size());
+    st = stream_new();
+    routed = event_new();
+    routed2 = event_new();
+    copies.assign(m->layers.begin() + (ptrdiff_t) l0, m->layers.end());
+    LentRange& mine = ranges[(size_t) own];
+    weights_from = copies.front().weights0;
+    weights_bytes = (size_t) (copies.back().weights1 - weights_from);
+    mine.add(weights, weights_bytes);
+    e1 = (int) g.eng_layers.size();
+    e0 = e1;
+    const size_t idd = (size_t) g.idx_dim;
+    for (Layer& l : copies) {
+        ls.push_back(&l);
+        if (l.eng >= 0) e0 = std::min(e0, l.eng);
+        // (its experts are the model's layer's: home())
+        l.held.clear();
+        l.blob.clear();
+        l.blob_pinned.clear();
+        l.use.clear();
+        l.total.clear();
+        l.start.clear();
+        l.moving.clear();
+        l.kv_vm.reset();
+        l.pooled_vm.reset();
+        if (l.has_idx) mine.add(l.tail, (size_t) kTail * 2 * idd);
+        if (l.swa) mine.add(l.kv, (size_t) l.kv_cells * l.kv_row());
+    }
+    if (m->dfly.on) {
+        const size_t rows = m->dfly.layers.size() * (size_t) kMaxT;
+        mine.add(pick_cells, rows * (size_t) g.idx_top_k);
+        mine.add(pick_n, rows);
+    }
+    if (E.mrope_d != nullptr) mine.add(mrope, (size_t) E.ctx * 3);
+    make_buffers();
+    if (!snapshot_layout()) return false;
+    std::vector<int> all{first.main_dev};
+    all.insert(all.end(), tier_devs.begin(), tier_devs.end());
+    make_devs(all);
+    staging_buffers();
+    fixed_plan = mine.plan.size();
+    weights_at = weights_from;
+    attention_smem();
+    rows_now = pass;
+    ok = true;
+    return true;
+}
+
+void Prompt::plan_cells(int64_t n) {
+    LentRange& r = ranges[(size_t) own];
+    r.plan.resize(fixed_plan);
+    for (Layer& l : copies)
+        if (!l.swa) {
+            r.add(l.kv, (size_t) n * l.kv_row());
+            r.add(l.pooled, (size_t) (n / m->g.idx_pool + 1) * (size_t) m->g.idx_dim);
+        }
+}
+
+void Prompt::place_weights() {
+    for (Layer& l : copies) move_weights(l, weights - weights_at);
+    weights_at = weights;
 }
 
 bool Prompt::products_fit() const {
@@ -1238,16 +1390,17 @@ void Prompt::make_buffers() {
     const auto& g = m->g;
     const size_t T = (size_t) cap, N = (size_t) g.n_embd, hc = (size_t) g.hc, Ld = (size_t) g.n_latent,
                  F = (size_t) g.n_ff_exp, Ex = (size_t) g.n_expert, K = (size_t) g.top_k;
-    const size_t PR = (size_t) pass;   // a pass's rows: the streams' buffers and the MoE pass's
+    const size_t PR = (size_t) pass;     // a pass's rows: the streams' buffers and the MoE pass's
+    const size_t W = later() ? PR : T;   // (the main GPU's of a pass are lent: pass_begin)
     size_t hmax = 0;
     for (const Layer& l : m->layers) hmax = std::max<size_t>(hmax, (size_t) l.H);
-    lalloc(X, T * hc * N);
+    lalloc(X, W * hc * N);
     lalloc(xh, T * N);
     lalloc(xn, T * N);
-    lalloc(y, T * N);
-    lalloc(sy, T * N);
-    lalloc(emb, T * N);
-    lalloc(post, T * hc);
+    lalloc(y, W * N);
+    lalloc(sy, W * N);
+    if (!later()) lalloc(emb, T * N);
+    lalloc(post, W * hc);
     lalloc(xq, MMQ::q8_bytes((int64_t) T, (int64_t) N));
     lalloc(qa, T * (size_t) g.q_lora);
     lalloc(qrq, MMQ::q8_bytes((int64_t) T, g.q_lora));
@@ -1274,10 +1427,10 @@ void Prompt::make_buffers() {
     lalloc(cells, T * (size_t) g.idx_top_k);
     lalloc(ncells, T);
     lalloc(sel_steps, (size_t) R * lamina::kernels::kStepCount);
-    const size_t n_mod = g.eng_layers.size(), eh = (size_t) g.eng_heads(), ed = (size_t) g.eng_dim;
-    lalloc(eraw, n_mod * T * eh * ed);
+    const size_t n_mod = (size_t) (e1 - e0), eh = (size_t) g.eng_heads(), ed = (size_t) g.eng_dim;
+    lalloc(eraw, n_mod * W * eh * ed);
     lalloc(erows, T * eh * ed);
-    lalloc(evalid, T);
+    lalloc(evalid, W);
     const size_t sub = std::min<size_t>(T, kSub);
     size_t widest = std::max<size_t>(eh * ed, N);
     lalloc(subq, MMQ::q8_bytes((int64_t) sub, (int64_t) std::max<size_t>(widest, (size_t) g.n_ff)));
@@ -1288,24 +1441,26 @@ void Prompt::make_buffers() {
     lalloc(logits_r, T * Ex);
     gsc_bytes = lamina::kernels::gemm_scratch_bytes((int64_t) T, (int64_t) Ex);
     lalloc(gsc, gsc_bytes);
-    lalloc(ids, T * K);
-    lalloc(wts, T * K);
-    lalloc(rin, T * Ld);
+    lalloc(ids, W * K);
+    lalloc(wts, W * K);
+    lalloc(rin, W * Ld);
     lalloc(sg, T * F);
     lalloc(su, T * F);
     lalloc(sh, T * F);
     lalloc(shq, MMQ::q8_bytes((int64_t) T, (int64_t) F));
-    lalloc(mq, MMQ::q8_bytes((int64_t) T, (int64_t) Ld));
-    lalloc(tmp, T * Ld);
-    lalloc(tok_d, T);
-    lalloc(pos_d, T);
+    lalloc(mq, MMQ::q8_bytes((int64_t) W, (int64_t) Ld));
+    lalloc(tmp, W * Ld);
+    if (!later()) lalloc(tok_d, T);
+    lalloc(pos_d, W);
     h_ids = halloc<int32_t>(PR * K);
     h_wts = halloc<float>(PR * K);
-    h_tok = halloc<int32_t>(PR);
+    if (!later()) h_tok = halloc<int32_t>(PR);
     h_pos = halloc<int32_t>(PR);
     h_valid = halloc<float>(PR);
-    reads = std::make_unique<EngramReads>(g, E.reader, (int) PR, halloc<uint8_t>(n_mod * PR * eh * ed));
-    eng_in.resize(n_mod);
+    reads = std::make_unique<EngramReads>(g, E.reader, (int) PR,
+                                          halloc<uint8_t>(std::max<size_t>(n_mod, 1) * PR * eh * ed));
+    reads->modules(e0, e1);
+    eng_in.resize(g.eng_layers.size());
     for (cudaEvent_t& e : eng_in) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     tq_h = halloc<uint8_t>(MMQ::q8_bytes((int64_t) PR, (int64_t) Ld));
     if (pass > cap) tq_h2 = halloc<uint8_t>(MMQ::q8_bytes((int64_t) PR, (int64_t) Ld));
@@ -1337,31 +1492,41 @@ bool Prompt::snapshot_layout() {
         return false;
     }
     // the multiples of snap_every a chunk can hold inside it
-    for (int64_t k = 0; k < ((int64_t) PR - 1) / E.snap_every + 1; ++k) snap_devs.push_back(dalloc<uint8_t>(snap_size));
+    const size_t n = (size_t) (((int64_t) PR - 1) / E.snap_every + 1);
+    if (!later()) {
+        for (size_t k = 0; k < n; ++k) snap_devs.push_back(dalloc<uint8_t>(snap_size));
+        return true;
+    }
+    // a second stage's layers are the trunk's last: one stretch of the layout, and two buffers for wanted ones
+    snap0 = snap_size;
+    for (const Layer* l : ls) {
+        if (!l->swa && !l->has_idx) continue;
+        snap0 = std::min(snap0, l->swa ? ring_off[(size_t) l->il] : tail_off[(size_t) l->il]);
+    }
+    snap1 = hring_off;
+    snap_devs.resize(n + 2);
+    for (uint8_t*& s : snap_devs) ranges[(size_t) own].add(s, snap1 - snap0);
     return true;
 }
 
-void Prompt::make_devs(const std::vector<int>& tier_devs) {
+void Prompt::make_devs(const std::vector<int>& all) {
     const auto& g = m->g;
     const size_t T = (size_t) cap, Ld = (size_t) g.n_latent, F = (size_t) g.n_ff_exp, K = (size_t) g.top_k;
     const size_t PR = (size_t) pass;
-    // a tier's rows at once: a half's (Prompt::run's halves, one after the other on its stream), else the pass's
+    // another GPU's rows at once: a half's (chunk_layers' halves, one after the other on its stream), else the pass's
     const size_t TR =
         pass > cap && halves_on && !trace ? (size_t) (((pass + cap - 1) / cap + 1) / 2) * (size_t) cap : PR;
-    // the GPUs' shares: the main GPU, then the tiers
-    std::vector<int> all{main_dev};
-    all.insert(all.end(), tier_devs.begin(), tier_devs.end());
+    const size_t mine = later() ? PR : T;   // (the main GPU's of a pass are lent: pass_begin)
     const size_t plan_n = PR * K * 6 + 16384;
+    devs.resize(all.size());   // (the buffers' places are planned by address)
+    n_held.assign(all.size(), 0);
     for (size_t i = 0; i < all.size(); ++i) {
-        lamina::core::OnDevice ds(all[i], i > 0);
-        MoeDev d;
+        const bool here = (int) i == own;
+        lamina::core::OnDevice ds(all[i]);
+        MoeDev& d = devs[i];
         d.gi = (int) i;
         d.dev = all[i];
-        if (i == 0) {
-            d.st = st;
-        } else {
-            d.st = stream_new();
-        }
+        d.st = here ? st : stream_new();
         d.cst = stream_new();
         for (cudaEvent_t* e : {&d.done, &d.done2, &d.copied[0], &d.copied[1], &d.used[0], &d.used[1]}) {
             *e = event_new();
@@ -1369,22 +1534,21 @@ void Prompt::make_devs(const std::vector<int>& tier_devs) {
         CK(cudaEventRecord(d.used[0], d.st));
         CK(cudaEventRecord(d.used[1], d.st));
         d.mmq = std::make_unique<MMQ::Context>();
-        d.tq = dalloc<uint8_t>(MMQ::q8_bytes((int64_t) (i == 0 ? T : TR), (int64_t) Ld));
-        d.eq = dalloc<uint8_t>(MMQ::q8_bytes(kPlanEntries, (int64_t) Ld));
-        d.gu = dalloc<float>((size_t) kPlanEntries * 2 * F);
-        d.h = dalloc<float>((size_t) kPlanEntries * F);
-        d.hq = dalloc<uint8_t>(MMQ::q8_bytes(kPlanEntries, (int64_t) F));
-        d.rows = dalloc<float>((size_t) kPlanEntries * Ld);
-        d.acc = dalloc<float>((i == 0 ? T : TR) * Ld);
+        dev_alloc(i, d.tq, MMQ::q8_bytes((int64_t) (here ? mine : TR), (int64_t) Ld));
+        dev_alloc(i, d.eq, MMQ::q8_bytes(kPlanEntries, (int64_t) Ld));
+        dev_alloc(i, d.gu, (size_t) kPlanEntries * 2 * F);
+        dev_alloc(i, d.h, (size_t) kPlanEntries * F);
+        dev_alloc(i, d.hq, MMQ::q8_bytes(kPlanEntries, (int64_t) F));
+        dev_alloc(i, d.rows, (size_t) kPlanEntries * Ld);
+        dev_alloc(i, d.acc, (here ? mine : TR) * Ld);
         d.ident_rows = MMQ::ids_table_rows(kPlanEntries);
         d.ident = dalloc<int32_t>((size_t) d.ident_rows);
         MMQ::iota(d.ident, d.ident_rows, d.st);
-        d.plan = dalloc<int32_t>(plan_n);
+        dev_alloc(i, d.plan, plan_n);
         d.plan_h = halloc<int32_t>(plan_n);
         if (pass > cap) d.plan_h2 = halloc<int32_t>(plan_n);
-        if (i > 0) d.acc_h = halloc<float>(PR * Ld);
-        if (i > 0 && sum_f16) d.acc16 = dalloc<__half>(TR * Ld);
-        devs.push_back(std::move(d));
+        if (!here) d.acc_h = halloc<float>(PR * Ld);
+        if (!here && sum_f16) dev_alloc(i, d.acc16, TR * Ld);
     }
 }
 
@@ -1401,15 +1565,17 @@ double Prompt::place_streamer() {
                 streamer = (int) i;
             }
     }
-    {
-        lamina::core::OnDevice ds(devs[(size_t) streamer].dev, streamer > 0);
-        for (uint8_t*& s : devs[(size_t) streamer].stage) s = dalloc<uint8_t>((size_t) kStage * stage_bytes + 4096);
-    }
     for (const MoeDev& d : devs) {
         lamina::core::OnDevice ds(d.dev, d.gi > 0);
         CK(cudaDeviceSynchronize());
     }
     return best;
+}
+
+void Prompt::staging_buffers() {
+    const lamina::core::OnDevice ds(devs[(size_t) streamer].dev);
+    for (uint8_t*& s : devs[(size_t) streamer].stage)
+        dev_alloc((size_t) streamer, s, (size_t) kStage * stage_bytes + 4096);
 }
 
 Prompt::Bufs Prompt::take() const {
@@ -1484,11 +1650,11 @@ bool Prompt::pass_begin() {
     if (lent_live) return true;
     const auto t0 = Clock::now();
     const int64_t n = lent_vm->chunks();
-    if (!E.lend_chunks(n)) return false;
+    if (!E.lend_chunks(0, n)) return false;
     auto take = [&] { return E.spare.take(); };
     if (!lent_vm->map_range(0, n, take)) {
         E.spare.unmap_from(*lent_vm, 0, n);
-        E.slots_back();
+        E.slots_back(0);
         return false;
     }
     const std::vector<size_t> z = lent_sizes();
@@ -1526,8 +1692,8 @@ void Prompt::pass_end() {
     const auto t0 = Clock::now();
     E.spare.unmap_from(*lent_vm, 0, lent_vm->chunks());
     lent_live = false;
-    E.slots_back();
-    const int q = E.queue_restore();
+    E.slots_back(0);
+    const int q = E.queue_restore(0);
     std::fprintf(stderr,
                  "lamina: the prompt's pass buffers %.2f GiB lent by the main GPU's slots (%.0f ms, back %.0f "
                  "ms, %d residents queued back)\n",
@@ -1537,24 +1703,35 @@ void Prompt::pass_end() {
 void Prompt::dense(const Mat& w, const uint8_t* x, int T, float* out, int64_t rows, size_t row0, int64_t ld) {
     const int64_t r = rows ? rows : w.n_out;
     const size_t row_bytes = (size_t) w.n_in / 32 * kQ8_0Bytes;
-    devs[0].mmq->run_dense(w.d + row0 * row_bytes, w.type, r, w.n_in, x, T, out, ld ? ld : r, st);
+    me().mmq->run_dense(w.d + row0 * row_bytes, w.type, r, w.n_in, x, T, out, ld ? ld : r, st);
 }
 
 void Prompt::q8(const float* x, int64_t rows, int64_t cols, uint8_t* out, int type, const int32_t* map, int64_t ld) {
     MMQ::quantize(x, map, out, type, cols, ld ? ld : cols, rows, st);
 }
 
-void Prompt::more_snap_devs() {
-    auto& v = E.chunk_snaps;
-    while (v.size() > snap_devs.size()) {
+std::vector<Mark> Prompt::marks_for(std::vector<int64_t> at, const Engine::Snaps* snaps) {
+    more_snap_devs(at);
+    std::vector<Mark> out;
+    for (const int64_t p : at)
+        if (void* const b = snaps->buffer ? snaps->buffer() : nullptr) out.push_back({p, static_cast<uint8_t*>(b)});
+    return out;
+}
+
+void Prompt::more_snap_devs(std::vector<int64_t>& at) {
+    const size_t room = next != nullptr ? next->p.snap_devs.size() : SIZE_MAX;   // (a second stage's are fixed)
+    while (at.size() > std::min(snap_devs.size(), room)) {
         void* b = nullptr;
-        if (soft(dmalloc(&b, snap_size))) {
+        if (snap_devs.size() < room && soft(dmalloc(&b, snap_size))) {
             snap_devs.push_back(static_cast<uint8_t*>(b));
             continue;
         }
-        const auto w = std::find_if(v.rbegin(), v.rend(), [&](int64_t p) { return p % E.snap_every != 0; });
-        if (w == v.rend()) break;   // (init() made the multiples' buffers)
-        v.erase(std::next(w).base());
+        const auto w = std::find_if(at.rbegin(), at.rend(), [&](int64_t p) { return p % E.snap_every != 0; });
+        if (w == at.rend()) {   // (init() made the multiples' buffers)
+            at.pop_back();
+            continue;
+        }
+        at.erase(std::next(w).base());
         if (!snap_dev_failed)
             std::fprintf(stderr, "lamina: no VRAM for a snapshot inside a chunk (%.1f MiB): not taken there\n",
                          (double) snap_size / (double) (1 << 20));
@@ -1562,20 +1739,31 @@ void Prompt::more_snap_devs() {
     }
 }
 
+void Prompt::count() {
+    for (size_t d = 0; d < n_held.size() && d < E.gpus.size(); ++d) {
+        E.gpus[d].hits += n_held[d];
+        E.hits += n_held[d];
+        n_held[d] = 0;
+    }
+    E.lookups += std::exchange(n_entries, 0);
+    E.table_ms += std::exchange(ms_table, 0.0);
+}
+
 void Prompt::engram_in(int e, int T) {
     const auto t0 = Clock::now();
     std::string err;
     const uint8_t* rows = reads->rows(e, err);
     if (rows == nullptr) engram_failed(err);
-    E.table_ms += ms_since(t0);
+    ms_table += ms_since(t0);
     const size_t bytes = EngramReads::module_bytes(m->g, T);
-    CK(cudaMemcpyAsync(eraw + (size_t) e * bytes, rows, bytes, cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpyAsync(eraw + (size_t) (e - e0) * bytes, rows, bytes, cudaMemcpyHostToDevice, st));
     const cudaEvent_t in = eng_in[(size_t) e];
     CK(cudaEventRecord(in, st));
     reads->done(e, [in] { (void) lamina::core::wait_event(in); });   // (an error: this thread's next call has it too)
 }
 
-void Prompt::plan_layer(Layer& l, int T, int hf, const int32_t* ids_h, const float* wts_h) {
+void Prompt::plan_layer(Layer& mine, int T, int hf, const int32_t* ids_h, const float* wts_h) {
+    Layer& l = home(mine);
     const auto& g = m->g;
     const int K = (int) g.top_k, nE = (int) g.n_expert;
     const size_t nd = devs.size();
@@ -1591,7 +1779,6 @@ void Prompt::plan_layer(Layer& l, int T, int hf, const int32_t* ids_h, const flo
     free_ents.resize((size_t) nE);
     for (auto& v : free_ents) v.clear();
     E.dump_route(1, l.il, T, ids_h);
-    int64_t on_gpus = 0;
     for (int e = 0; e < T * K; ++e) {
         const int x = ids_h[e];
         l.use[(size_t) x] += 1.f;
@@ -1601,14 +1788,12 @@ void Prompt::plan_layer(Layer& l, int T, int hf, const int32_t* ids_h, const flo
             if (l.held[d].n > 0 && l.held[d].slot_of[(size_t) x] >= 0) holder = (int) d;
         if (holder >= 0) {
             slot_ents[(size_t) holder][(size_t) l.held[(size_t) holder].slot_of[(size_t) x]].push_back(e);
-            ++E.gpus[(size_t) holder].hits;
-            ++on_gpus;
+            ++n_held[(size_t) holder];
         } else {
             free_ents[(size_t) x].push_back(e);
         }
     }
-    E.lookups += (int64_t) T * K;
-    E.hits += on_gpus;
+    n_entries += (int64_t) T * K;
     std::vector<std::pair<int, const std::vector<int32_t>*>> seq;
     for (size_t d = 0; d < nd; ++d) {
         DevPlan& dp = plan.plans[d];
@@ -1642,7 +1827,7 @@ void Prompt::plan_layer(Layer& l, int T, int hf, const int32_t* ids_h, const flo
 void Prompt::route_out(Layer& l, int T, int r0, int hf) {
     const auto& g = m->g;
     const int K = (int) g.top_k, Ld = (int) g.n_latent;
-    MoeDev& d0 = devs[0];
+    MoeDev& d0 = me();
     q8(rin + (size_t) r0 * Ld, T, Ld, d0.tq, l.fmt.gu_type);
     CK(cudaMemcpyAsync(h_ids + (size_t) r0 * K, ids + (size_t) r0 * K, (size_t) T * K * 4, cudaMemcpyDeviceToHost, st));
     CK(cudaMemcpyAsync(h_wts + (size_t) r0 * K, wts + (size_t) r0 * K, (size_t) T * K * 4, cudaMemcpyDeviceToHost, st));
@@ -1657,9 +1842,9 @@ void Prompt::start_moe(Layer& l, int T, int r0, int hf) {
     mark(1);
     plan_layer(l, T, hf, h_ids + (size_t) r0 * K, h_wts + (size_t) r0 * K);
     mark(2);
-    if (streamer != 0) enqueue(devs[0], l, T, hf, r0);
-    for (size_t d = 1; d < devs.size(); ++d)
-        if ((int) d != streamer) enqueue(devs[d], l, T, hf, r0);
+    if (streamer != own) enqueue(me(), l, T, hf, r0);
+    for (size_t d = 0; d < devs.size(); ++d)
+        if ((int) d != streamer && (int) d != own) enqueue(devs[d], l, T, hf, r0);
     enqueue(devs[(size_t) streamer], l, T, hf, r0);
 }
 

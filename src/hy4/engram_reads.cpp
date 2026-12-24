@@ -43,7 +43,7 @@ size_t EngramReads::module_bytes(const Geometry& g, int rows) {
 }
 
 EngramReads::EngramReads(const Geometry& g, lamina::ngram::PleReader& reader, int rows, uint8_t* raw)
-    : g_(g), reader_(reader), rows_(rows), raw_(raw),
+    : g_(g), reader_(reader), rows_(rows), raw_(raw), hi_(g.eng_layers.size()),
       ids_(g.eng_layers.size() * (size_t) rows * (size_t) g.eng_heads()), free_(g.eng_layers.size(), 1),
       idle_(g.eng_layers.size()), th_([this] { issue_loop(); }) {}
 
@@ -58,10 +58,17 @@ EngramReads::~EngramReads() {
     th_.join();
 }
 
-std::shared_ptr<EngramReads::Chunk> EngramReads::chunk_of(const std::vector<int32_t>& seq, int T) const {
+void EngramReads::modules(int lo, int hi) {
+    drop(next_);
+    drop(now_);
+    lo_ = (size_t) lo;
+    hi_ = (size_t) hi;
+}
+
+std::shared_ptr<EngramReads::Chunk> EngramReads::chunk_of(const std::vector<int32_t>& seq, int T, int64_t p0) const {
     auto c = std::make_shared<Chunk>();
-    c->p0 = (int64_t) seq.size() - T;
-    c->before = (int) std::min<int64_t>(c->p0, g_.ngram - 1);
+    c->p0 = p0;
+    c->before = (int) std::min<int64_t>((int64_t) seq.size() - T, g_.ngram - 1);
     c->toks.assign(seq.end() - T - c->before, seq.end());
     return c;
 }
@@ -79,13 +86,13 @@ void EngramReads::drop(std::shared_ptr<Chunk>& c) {
         lk.unlock();
         reader_.collect(t, err);
         lk.lock();
-        free_[c->collected] = 1;
+        free_[lo_ + c->collected] = 1;
     }
     c.reset();
 }
 
-void EngramReads::start(const std::vector<int32_t>& seq, int T) {
-    std::shared_ptr<Chunk> c = chunk_of(seq, T);
+void EngramReads::start(const std::vector<int32_t>& seq, int T, int64_t p0) {
+    std::shared_ptr<Chunk> c = chunk_of(seq, T, p0);
     if (next_ && next_->p0 == c->p0 && next_->before == c->before && next_->toks == c->toks) {
         now_ = std::move(next_);
         next_.reset();
@@ -104,8 +111,7 @@ void EngramReads::start(const std::vector<int32_t>& seq, int T) {
 void EngramReads::follow(const int32_t* toks, int T) {
     std::vector<int32_t> seq = now_->toks;   // the hash reads no further back
     seq.insert(seq.end(), toks, toks + T);
-    std::shared_ptr<Chunk> c = chunk_of(seq, T);
-    c->p0 = now_->p0 + now_->rows();
+    std::shared_ptr<Chunk> c = chunk_of(seq, T, now_->p0 + now_->rows());
     next_ = std::move(c);
     {
         const std::lock_guard<std::mutex> lk(mu_);
@@ -118,9 +124,10 @@ const uint8_t* EngramReads::rows(int e, std::string& err) {
     lamina::ngram::PleReader::Ticket t;
     {
         std::unique_lock<std::mutex> lk(mu_);
-        cv_.wait(lk, [&] { return now_->tickets.size() > (size_t) e; });
-        t = now_->tickets[(size_t) e];
-        now_->collected = (size_t) e + 1;
+        const size_t at = (size_t) e - lo_;
+        cv_.wait(lk, [&] { return now_->tickets.size() > at; });
+        t = now_->tickets[at];
+        now_->collected = at + 1;
     }
     return reader_.collect(t, err) ? place((size_t) e) : nullptr;
 }
@@ -150,22 +157,23 @@ void EngramReads::issue_loop() {
 /// Chunk c's rows hashed and asked for, each module's once its place is free
 void EngramReads::issue(Chunk& c, std::unique_lock<std::mutex>& lk) {
     if (c.dropped) return;
-    const size_t n_mod = g_.eng_layers.size(), heads = (size_t) g_.eng_heads(), T = (size_t) c.rows();
+    const size_t lo = lo_, hi = hi_, heads = (size_t) g_.eng_heads(), T = (size_t) c.rows();
     lk.unlock();
-    std::vector<uint32_t> r(n_mod * heads);
+    std::vector<uint32_t> r(g_.eng_layers.size() * heads);
     for (size_t t = 0; t < T; ++t) {
         engram_ids(g_, c.toks, (int64_t) t + c.before, r.data());
-        for (size_t e = 0; e < n_mod; ++e) std::copy_n(r.data() + e * heads, heads, ids_.data() + (e * T + t) * heads);
+        for (size_t e = lo; e < hi; ++e)
+            std::copy_n(r.data() + e * heads, heads, ids_.data() + ((e - lo) * T + t) * heads);
     }
     lk.lock();
-    for (size_t e = 0; e < n_mod; ++e) {
+    for (size_t e = lo; e < hi; ++e) {
         cv_.wait(lk, [&] { return c.dropped || free_[e]; });
         if (c.dropped) return;
         free_[e] = 0;
         const std::function<void()> idle = std::exchange(idle_[e], nullptr);
         lk.unlock();
         if (idle) idle();
-        const auto ticket = reader_.issue(ids_.data() + e * T * heads, T * heads, place(e));
+        const auto ticket = reader_.issue(ids_.data() + (e - lo) * T * heads, T * heads, place(e));
         lk.lock();
         c.tickets.push_back(ticket);
         cv_.notify_all();

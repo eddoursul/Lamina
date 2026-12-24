@@ -27,6 +27,9 @@ public:
     /// `bytes` on the current device, at cudaMalloc's alignment (256); a device without room for them ends the run
     /// (Fatal, said)
     uint8_t* take(uint64_t bytes);
+    /// Where the current device's next weight goes: what take() gives until then lies in one span from here (null: the
+    /// weights of this device are not in one range, or none was taken yet)
+    const uint8_t* next() const;
     /// `n` bytes from the host's `src` on the current device, `tail` zero bytes after them
     uint8_t* copy(const void* src, uint64_t n, uint64_t tail = 0);
     /// `h` on the current device

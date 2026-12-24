@@ -33,9 +33,11 @@ using lamina::core::Mat;
 struct SlotSet {
     uint8_t* slots = nullptr;   // n blobs, the layer's stride apart (device)
     int n = 0;
-    std::vector<int32_t> slot_of;       // [n_expert]: its slot or -1 (host)
-    std::vector<int32_t> slot_expert;   // [n]: its expert or -1
-    int32_t* slot_of_d = nullptr;       // slot_of on that GPU
+    std::vector<int32_t> slot_of;                 // [n_expert]: its slot or -1 (host)
+    std::vector<int32_t> slot_expert;             // [n]: its expert or -1
+    int32_t* slot_of_d = nullptr;                 // slot_of on that GPU
+    std::shared_ptr<lamina::core::VmmRange> vm;   // the slots' range where their chunks can be lent
+                                                  // (Engine::lend_chunks)
 };
 
 struct Layer {
@@ -44,6 +46,9 @@ struct Layer {
     int eng = -1;   // its Engram module, or -1
     int H = 0;
     float theta = 0;   // rope theta_scale = base^(-2 / n_rot)
+    // its weights on the GPU, one span of Model::weights (null: apart), so a copy of the span is the layer on another
+    // GPU
+    const uint8_t *weights0 = nullptr, *weights1 = nullptr;
     const float *attn_norm = nullptr, *sinks = nullptr, *q_a_norm = nullptr, *kv_a_norm = nullptr, *post_attn = nullptr,
                 *ffn_norm = nullptr, *post_ffw = nullptr;
     Mat q_a, q_b, kv_a, k_b, v_b, wo, gate;
@@ -82,8 +87,8 @@ struct Layer {
     int64_t kv_cells = 0;
     bool kv_q8 = false;   // its rows in q8_0 (--kv q8_0: the sparse layers'), else halves
     size_t kv_row() const { return kv_q8 ? (size_t) hy4k::kKvQ8Row : (size_t) hy4k::kKvRow * sizeof(__half); }
-    // the K/V grown with the context (Engine::ensure): the sparse layer's cells and pooled keys; the main GPU's slots
-    std::shared_ptr<lamina::core::VmmRange> kv_vm, pooled_vm, slot_vm;
+    // the K/V grown with the context (Engine::ensure): the sparse layer's cells and pooled keys
+    std::shared_ptr<lamina::core::VmmRange> kv_vm, pooled_vm;
     float* pooled = nullptr;   // the indexer's pooled keys [ctx / pool][idx_dim]
     float* tail = nullptr;     // the indexer's last kTail cells' value and gate rows [kTail][2][idx_dim]
 };

@@ -2,6 +2,7 @@
 // line (run_engine: the parse, the setup, generate mode); lamina::hy4::run and check_args (lamina/hy4/engine.hpp).
 #include "hy4_dfly_file.hpp"
 #include "hy4_engine.hpp"
+#include "hy4_stage.hpp"
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/core/peer_link.hpp"
@@ -103,8 +104,8 @@ struct Serve {
         }
         E.spare.unmap_from(*enc_vm, 0, enc_vm->chunks());
         enc_vm.reset();
-        E.slots_back();
-        const int q = E.queue_restore();
+        E.slots_back(0);
+        const int q = E.queue_restore(0);
         std::fprintf(stderr,
                      "lamina: the image encoder's loan back to the main GPU's slots (%d residents queued back)\n", q);
     }
@@ -122,7 +123,7 @@ struct Serve {
             auto vm = std::make_unique<lamina::core::VmmRange>();
             if (!vm->reserve(bytes)) {
                 why = "no address range of " + std::to_string(bytes >> 20) + " MiB";
-            } else if (!E.lend_chunks(vm->chunks())) {
+            } else if (!E.lend_chunks(0, vm->chunks())) {
                 why = "the main GPU's slots cannot spare " + std::to_string(bytes >> 20) + " MiB";
             } else {
                 auto take = [&] { return E.spare.take(); };
@@ -130,8 +131,8 @@ struct Serve {
                     enc_vm = std::move(vm);
                 } else {
                     E.spare.unmap_from(*vm, 0, vm->chunks());
-                    E.slots_back();
-                    E.queue_restore();
+                    E.slots_back(0);
+                    E.queue_restore(0);
                     why = "the main GPU has no " + std::to_string(bytes >> 20) + " MiB to map";
                 }
             }
@@ -509,7 +510,12 @@ struct Args {
     bool adapt = true;
     bool tier_doorbell = false;
     std::vector<int> tier_devs;
+    int split = 0;            // --prompt-split: the second stage's first layer (0: one stage)
+    int64_t split_from = 0;   // --prompt-split-from (0: kSplitFrom)
 };
+
+/// A part of fewer tokens reads slower in two stages: the weights' way across, and one stage idle at each end
+constexpr int64_t kSplitFrom = 40960;
 
 /// The command line into `o`, DFly's file read now (its config and the shard's header): 0, else the exit code
 /// with the reason on stderr
@@ -570,7 +576,15 @@ int parse_args(int argc, char** argv, Args& o) {
         else if (a == "--prefill-lend")
             o.prefill_lend = std::max(0, std::atoi(next()));   // the prompt buffers lent after N tokens
         else if (a == "--adapt-every")
-            o.adapt = std::atoi(next()) != 0;                      // 0: the start's placement stays (Engine::adapt)
+            o.adapt = std::atoi(next()) != 0;   // 0: the start's placement stays (Engine::adapt)
+        else if (a == "--prompt-split") {       // prompts in two stages, from this layer on a tier
+            const std::string v = next();
+            if (v.find(',') != std::string::npos) {
+                std::fprintf(stderr, "lamina: --prompt-split takes one layer on Hy4-flash's path (two stages)\n");
+                return 2;
+            }
+            o.split = std::atoi(v.c_str());
+        } else if (a == "--prompt-split-from") o.split_from = std::max<int64_t>(0, std::atoll(next()));
         else if (a == "--tier-doorbell") o.tier_doorbell = true;   // the tiers' shares queued behind doorbells
         else if (a == "--kv-grow") o.kv_grow = true;
         else if (a == "--vision") o.vision = true;   // pictures: GENI requests, --emb (the rows lamina-vision's)
@@ -831,6 +845,10 @@ int run_engine(int argc, char** argv, bool check_only) {
         std::fprintf(stderr, "lamina: the prompt path's buffers take %.0f MiB of the main GPU\n",
                      (double) (free0 > free1 ? free0 - free1 : 0) / (double) (1 << 20));
     }
+    Stage second(E, P);
+    if (o.split > 0 && E.prompt != nullptr &&
+        second.init(o.split, o.tier_devs, o.split_from > 0 ? o.split_from : kSplitFrom))
+        E.stage = &second;
     E.place_slots(o.expert_vram, o.tier_devs);
     {
         std::vector<int> devs;

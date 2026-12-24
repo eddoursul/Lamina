@@ -125,7 +125,9 @@ void Engine::place_slots(double main_gib, const std::vector<int>& tier_devs) {
         CK(cudaMemcpy(t.out_d, &out, sizeof out, cudaMemcpyHostToDevice));
         CK(cudaMemcpy(t.flag_d, &none, sizeof none, cudaMemcpyHostToDevice));
         CK(cudaMemset(t.counter_d, 0, sizeof(unsigned)));
-        t.S = slots_for(-1, (size_t) 1280 << 20);
+        t.S = slots_for(-1, kTierReserve);
+        if (elastic && std::find(lend_tiers.begin(), lend_tiers.end(), d) != lend_tiers.end())
+            t.spare = std::make_unique<lamina::core::VmmPool>();
         gpus.push_back(std::move(t));
     }
     for (Gpu& gp : gpus) {   // the slots' copies: a stream and an issuing thread a GPU
@@ -160,16 +162,16 @@ void Engine::place_slots(double main_gib, const std::vector<int>& tier_devs) {
             s.slot_of_d = dalloc<int32_t>((size_t) g.n_expert);
             if (!ok || gpus[gi].S <= 0) continue;
             s.n = gpus[gi].S;
-            if (gi == 0 && elastic) {   // a range the K/V can take the last slots' chunks from
-                l.slot_vm = std::make_shared<lamina::core::VmmRange>();
+            if (gi == 0 ? elastic : gpus[gi].spare != nullptr) {   // a range that lends the last slots' chunks
+                s.vm = std::make_shared<lamina::core::VmmRange>();
                 const uint64_t G = lamina::core::vmm_granularity();
                 const int64_t mapped = (int64_t) (((uint64_t) s.n * l.stride + kWeightPad + G - 1) / G);
-                if (!l.slot_vm->reserve((uint64_t) (s.n + lend_slots) * l.stride + kWeightPad) ||
-                    !l.slot_vm->map_range(0, mapped, [] { return (lamina::core::VmmChunk) 0; })) {
-                    std::fprintf(stderr, "lamina: the main GPU's expert slots could not be mapped\n");
+                if (!s.vm->reserve((uint64_t) (s.n + (gi == 0 ? lend_slots : 0)) * l.stride + kWeightPad) ||
+                    !s.vm->map_range(0, mapped, [] { return (lamina::core::VmmChunk) 0; })) {
+                    std::fprintf(stderr, "lamina: %s expert slots could not be mapped\n", whose((int) gi).c_str());
                     throw Fatal{1};
                 }
-                s.slots = l.slot_vm->base();
+                s.slots = s.vm->base();
             } else {
                 s.slots = dalloc<uint8_t>((size_t) s.n * l.stride);
             }
@@ -227,7 +229,7 @@ void Engine::place_slots(double main_gib, const std::vector<int>& tier_devs) {
             whole < layers ? " (the others' on the CPU: their arena not one pinned block)" : "");
     }
     tier_used.assign(gpus.size(), 0);
-    s_max = gpus.empty() ? 0 : std::max(gpus[0].S, 0);
+    for (Gpu& gp : gpus) gp.s_max = std::max(gp.S, 0);
     for (size_t gi = 0; gi < gpus.size(); ++gi)
         std::fprintf(
             stderr, "lamina: GPU %d, %s: %d of %lld routed experts a layer (%.2f GiB)%s\n", gpus[gi].dev,
@@ -404,26 +406,26 @@ int Engine::pump() {
     int started = 0;
     for (size_t gi = 0; gi < gpus.size(); ++gi) {
         Gpu& gp = gpus[gi];
-        if (gi == 0 && restore_next < restore.size()) {   // the residents a lend displaced, ahead of the plan
+        if (gp.restore_next < gp.restore.size()) {   // the residents a lend displaced, ahead of the plan
             size_t blob = 0;
             for (const Layer& l : m->layers)
                 if (!l.dense) blob = std::max(blob, l.fmt.bytes);
             const size_t cap = std::max<size_t>(
                 8, (size_t) (gp.h2d_gbps * 1e9 * kMoveWindowMs / 1000.0 / (double) std::max<size_t>(blob, 1)));
-            while (gp.moves.size() < cap && restore_next < restore.size()) {
-                const Planned c = restore[restore_next++];
+            while (gp.moves.size() < cap && gp.restore_next < gp.restore.size()) {
+                const Planned c = gp.restore[gp.restore_next++];
                 Layer& l = m->layers[(size_t) c.li];
-                const SlotSet& s0 = l.held[0];
-                if (c.k >= s0.n || s0.slot_expert[(size_t) c.k] != -1 || l.moving[(size_t) c.e]) continue;
+                const SlotSet& hs = l.held[gi];
+                if (c.k >= hs.n || hs.slot_expert[(size_t) c.k] != -1 || l.moving[(size_t) c.e]) continue;
                 bool held = false;
                 for (const SlotSet& so : l.held) held = held || (so.n > 0 && so.slot_of[(size_t) c.e] >= 0);
                 if (held) continue;
-                issue(c.li, 0, c.k, c.e);
+                issue(c.li, (int) gi, c.k, c.e);
                 ++started;
             }
-            if (restore_next >= restore.size()) {
-                restore.clear();
-                restore_next = 0;
+            if (gp.restore_next >= gp.restore.size()) {
+                gp.restore.clear();
+                gp.restore_next = 0;
             }
         }
         if (gp.next >= gp.backlog.size()) continue;
@@ -469,9 +471,8 @@ void Engine::step_moves() {
 }
 
 bool Engine::moves_waiting() const {
-    if (restore_next < restore.size()) return true;
     for (const Gpu& gp : gpus)
-        if (gp.next < gp.backlog.size()) return true;
+        if (gp.restore_next < gp.restore.size() || gp.next < gp.backlog.size()) return true;
     return false;
 }
 

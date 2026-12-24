@@ -4,6 +4,8 @@
 #include "hy4_engine.hpp"
 #include "hy4_kernels.cuh"
 #include "hy4_prompt.cuh"
+#include "hy4_stage.hpp"
+#include "lamina/core/poll_wait.hpp"
 
 namespace lamina::hy4 {
 
@@ -499,51 +501,95 @@ void Prompt::attention_smem() {
                             (int) sizeof(hy4p::AttnSmem)));
 }
 
-void Prompt::run(const int32_t* toks, int T, int T_next, const Engine::Snaps* snaps) {
-    const auto& g = m->g;
+void Prompt::run(const int32_t* toks, int T, int T_next, const std::vector<Mark>& at) {
     if (T > rows_now) {
         std::fprintf(stderr, "lamina: a prompt chunk of %d rows, its buffers %d\n", T, rows_now);
         throw Fatal{1};
     }
-    const int N = (int) g.n_embd, hc = (int) g.hc;
-    if (E.chunk_snaps.size() > snap_devs.size()) more_snap_devs();
+    marks = at;
+    mr = E.mr;
     E.ensure(E.pos() + T);
     const int64_t p0 = E.pos();
     for (int t = 0; t < T; ++t) E.seq.push_back(toks[t]);
-    reads->start(E.seq, T);
+    reads->start(E.seq, T, p0);
     if (T_next > 0) reads->follow(toks + T, T_next);
-    for (int t = 0; t < T; ++t) {
-        h_valid[t] = engram_valid(g, toks[t]) ? 1.f : 0.f;
-        h_pos[t] = (int32_t) (p0 + t);
-        h_tok[t] = toks[t];
-    }
+    for (int t = 0; t < T; ++t) h_tok[t] = toks[t];
     CK(cudaMemcpyAsync(tok_d, h_tok, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-    CK(cudaMemcpyAsync(pos_d, h_pos, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-    // the dense steps' sub-chunks: as even as cap allows (one when the chunk fits)
-    const int nsub = (T + cap - 1) / cap, ssz = (T + nsub - 1) / nsub;
-    pass_p0 = p0;
-    for (int r0 = 0; r0 < T; r0 += ssz) {   // the embeddings into the streams, a sub-chunk at a time
-        const int ts = std::min(ssz, T - r0);
-        K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, g.n_vocab, tok_d + r0, ts, N, emb, st);
-        if (E.img)   // a picture's cells: its rows, a copy a run
-            for (int t = 0; t < ts;) {
-                const int32_t row = E.img->row(p0 + r0 + t);
-                if (row < 0) {
-                    ++t;
-                    continue;
-                }
-                int len = 1;
-                while (t + len < ts && E.img->row(p0 + r0 + t + len) == row + len) ++len;
-                CK(cudaMemcpyAsync(emb + (size_t) t * N, E.img->rows.data() + (size_t) row * N, (size_t) len * N * 4,
-                                   cudaMemcpyHostToDevice, st));
-                t += len;
-            }
-        hy4k::k_streams_init<<<ts, hy4k::kThreads, 0, st>>>(emb, X + (size_t) r0 * hc * N, hc, N);
-    }
-    CK(cudaMemcpyAsync(evalid, h_valid, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+    rows_in(toks, T, p0);
     std::fill(std::begin(ph), std::end(ph), 0.0);
     ph_t = Clock::now();
     const auto c0 = Clock::now();
+    if (next != nullptr) next->open(toks, T, T_next, p0, marks);
+    chunk_layers(T, p0);
+    if (next == nullptr) head(X + (size_t) (T - 1) * (size_t) (m->g.hc * m->g.n_embd), T, p0);
+    snaps_out();
+    count();
+    ++E.forwards;
+    if (trace) {
+        mark(5);
+        std::fprintf(stderr,
+                     "lamina: chunk of %d rows at %lld: %.0f ms; attention and indexer %.0f, routing %.0f, plan "
+                     "%.0f, experts %.0f, the rest %.0f\n",
+                     T, (long long) p0, ms_since(c0), ph[0], ph[1], ph[2], ph[3], ph[5]);
+    }
+}
+
+void Prompt::run_stage(const std::vector<int32_t>& toks, int before, int T, int T_next, int64_t p0,
+                       const std::vector<Mark>& at) {
+    marks = at;
+    if (e1 > e0) {
+        reads->start({toks.begin(), toks.begin() + before + T}, T, p0);
+        if (T_next > 0) reads->follow(toks.data() + before + T, T_next);
+    }
+    rows_in(toks.data() + before, T, p0);
+    chunk_layers(T, p0);
+    snaps_out();
+}
+
+void Prompt::rows_in(const int32_t* toks, int T, int64_t p0) {
+    for (int t = 0; t < T; ++t) {
+        h_valid[t] = engram_valid(m->g, toks[t]) ? 1.f : 0.f;
+        h_pos[t] = (int32_t) (p0 + t);
+    }
+    CK(cudaMemcpyAsync(pos_d, h_pos, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpyAsync(evalid, h_valid, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+}
+
+void Prompt::enter(int r0, int ts, int sub, int T, int64_t p0) {
+    if (later()) {
+        E.stage->take_in(r0, ts, sub, T);
+        return;
+    }
+    const auto& g = m->g;
+    const int N = (int) g.n_embd, hc = (int) g.hc;
+    if (next != nullptr) next->wait_sent(r0 + ts);
+    K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, g.n_vocab, tok_d + r0, ts, N, emb, st);
+    if (E.img)   // a picture's cells: its rows, a copy a run
+        for (int t = 0; t < ts;) {
+            const int32_t row = E.img->row(p0 + r0 + t);
+            if (row < 0) {
+                ++t;
+                continue;
+            }
+            int len = 1;
+            while (t + len < ts && E.img->row(p0 + r0 + t + len) == row + len) ++len;
+            CK(cudaMemcpyAsync(emb + (size_t) t * N, E.img->rows.data() + (size_t) row * N, (size_t) len * N * 4,
+                               cudaMemcpyHostToDevice, st));
+            t += len;
+        }
+    hy4k::k_streams_init<<<ts, hy4k::kThreads, 0, st>>>(emb, X + (size_t) r0 * hc * N, hc, N);
+}
+
+void Prompt::leave(int r0, int n, int sub) {
+    if (next != nullptr) next->send(r0, n, sub);
+}
+
+void Prompt::chunk_layers(int T, int64_t p0) {
+    const auto& g = m->g;
+    const int N = (int) g.n_embd, hc = (int) g.hc;
+    // the dense steps' sub-chunks: as even as cap allows (one when the chunk fits)
+    const int nsub = (T + cap - 1) / cap, ssz = (T + nsub - 1) / nsub;
+    pass_p0 = p0;
     eng_T = T;
     const size_t ew = (size_t) g.eng_heads() * (size_t) g.eng_dim;
     auto view = [&](int r0, int ts) {   // a sub-chunk's views; the head-group tables for its rows (cap at most)
@@ -561,15 +607,19 @@ void Prompt::run(const int32_t* toks, int T, int T_next, const Engine::Snaps* sn
     auto engram = [&](const Layer& l) {   // the layer's rows for the whole chunk, before its first sub-chunk
         if (l.eng >= 0) engram_in(l.eng, T);
     };
+    auto sub_front = [&](Layer& l, int r0, int ts) {
+        if (&l == ls.front()) enter(r0, ts, ssz, T, p0);
+        view(r0, ts);
+        front(l, ts, p0 + r0);
+    };
     if (halves_on && nsub >= 2 && devs.size() > 1 && !trace && tq_h2) {
-        // two halves of sub-chunks: one half's dense steps on the main GPU while the tiers run the other's experts
+        // two halves of sub-chunks: one half's dense steps on its GPU while the others run the other's experts
         const int nh0 = (nsub + 1) / 2, T0 = std::min(T, nh0 * ssz);
         const int hr0[2] = {0, T0}, hT[2] = {T0, T - T0};
         auto dense_half = [&](Layer& l, int hf) {
             for (int r0 = hr0[hf]; r0 < hr0[hf] + hT[hf]; r0 += ssz) {
                 const int ts = std::min(ssz, hr0[hf] + hT[hf] - r0);
-                view(r0, ts);
-                front(l, ts, p0 + r0);
+                sub_front(l, r0, ts);
                 if (l.dense) dense_ffn(l, ts);
                 else moe_a(l, ts, r0, true);
             }
@@ -579,7 +629,8 @@ void Prompt::run(const int32_t* toks, int T, int T_next, const Engine::Snaps* sn
             if (pend[hf]) finish_moe(*pend[hf], hT[hf], hr0[hf], hf);
             pend[hf] = nullptr;
         };
-        for (Layer& l : m->layers) {
+        for (Layer* lp : ls) {
+            Layer& l = *lp;
             engram(l);
             if (l.dense) {
                 finish(0);
@@ -601,14 +652,16 @@ void Prompt::run(const int32_t* toks, int T, int T_next, const Engine::Snaps* sn
             pend[1] = &l;
         }
         finish(0);
+        leave(hr0[0], hT[0], ssz);
         finish(1);
+        leave(hr0[1], hT[1], ssz);
     } else {
-        for (Layer& l : m->layers) {
+        for (Layer* lp : ls) {
+            Layer& l = *lp;
             engram(l);
             for (int r0 = 0; r0 < T; r0 += ssz) {   // the dense steps a sub-chunk at a time
                 const int ts = std::min(ssz, T - r0);
-                view(r0, ts);
-                front(l, ts, p0 + r0);
+                sub_front(l, r0, ts);
                 mark(0);
                 if (l.dense) dense_ffn(l, ts);
                 else moe_a(l, ts, r0, nsub > 1);
@@ -617,8 +670,14 @@ void Prompt::run(const int32_t* toks, int T, int T_next, const Engine::Snaps* sn
             if (!l.dense) moe_b(l, T, nsub > 1);
             mark(5);
         }
+        leave(0, T, ssz);
     }
     view(0, T);   // the whole chunk's views (the MTP block's catch-up: a chunk of one sub-chunk, its tables made)
+}
+
+void Prompt::head(const float* Xl, int T, int64_t p0) {
+    const auto& g = m->g;
+    const int N = (int) g.n_embd, hc = (int) g.hc;
     // the head over the last row; with the MTP block kept up, every row's normed final hidden (y) for its catch-up;
     // with DFly's, the last row's in the ring (its picks kept above)
     if (E.drafts_on && m->has_mtp) {
@@ -628,8 +687,8 @@ void Prompt::run(const int32_t* toks, int T, int T_next, const Engine::Snaps* sn
         // the ring as of each snapshot inside the chunk (the block's first row after a restore there takes the
         // state of the row before): the ring before the chunk, the chunk's rows up to the snapshot; before the
         // catch-up, whose attention takes y
-        for (size_t si = 0; si < E.chunk_snaps.size(); ++si) {
-            const int64_t S = E.chunk_snaps[si];
+        for (size_t si = 0; si < marks.size(); ++si) {
+            const int64_t S = marks[si].at;
             uint8_t* hr = snap_devs[si] + hring_off;
             CK(cudaMemcpyAsync(hr, E.hring, (size_t) Engine::kHRing * N * 4, cudaMemcpyDeviceToDevice, st));
             for (int64_t q = std::max<int64_t>(p0, S - Engine::kHRing); q < S; ++q)
@@ -637,48 +696,47 @@ void Prompt::run(const int32_t* toks, int T, int T_next, const Engine::Snaps* sn
                                    (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
         }
         mtp_catch_up(T, p0);
-    } else {
-        const float* Xl = X + (size_t) (T - 1) * hc * N;
-        hy4k::k_hc_pre<<<1, hy4k::kThreads, 0, st>>>(Xl, m->ohc_fn, m->ohc_scale, m->ohc_base, hc, N, hc, g.eps,
-                                                     g.hc_eps, 0.f, nullptr, xh, m->out_norm, xn, g.eps);
-        K::bf16_gemv_fp32_mmvf_multi(xn, m->head, E.logits, N, g.n_vocab, 1, st);
-        if (E.drafts_on) {
-            hy4k::k_ring_store<<<1, hy4k::kThreads, 0, st>>>(xn, E.hring, pos_d + (T - 1), Engine::kHRing, N);
-            E.snap_base = p0 + T - 1;
-            E.snap_rows = 1;
-        }
+        return;
     }
-    bool copied = false;
-    for (size_t si = 0; si < E.chunk_snaps.size(); ++si) {   // the snapshots inside the chunk, in order
-        const int64_t S = E.chunk_snaps[si];
-        uint8_t* sd = snap_devs[si];
-        // each to a pinned checkpoint buffer of the cache's, its header saying no logits follow (none to give:
-        // not taken)
-        auto* const ck_host = static_cast<uint8_t*>(snaps && snaps->buffer ? snaps->buffer() : nullptr);
-        if (ck_host == nullptr) continue;
-        for (const Layer& l : E.cl) {   // tails as they are (a snapshot at a multiple of the pool reads none)
-            if (!l.has_idx) continue;
-            const size_t li = l.mtp ? (size_t) g.n_layers : (size_t) l.il;
-            CK(cudaMemcpyAsync(sd + tail_off[li], l.tail, (size_t) kTail * 2 * (size_t) g.idx_dim * 4,
-                               cudaMemcpyDeviceToDevice, st));
+    hy4k::k_hc_pre<<<1, hy4k::kThreads, 0, st>>>(Xl, m->ohc_fn, m->ohc_scale, m->ohc_base, hc, N, hc, g.eps, g.hc_eps,
+                                                 0.f, nullptr, xh, m->out_norm, xn, g.eps);
+    K::bf16_gemv_fp32_mmvf_multi(xn, m->head, E.logits, N, g.n_vocab, 1, st);
+    if (E.drafts_on) {
+        hy4k::k_ring_store<<<1, hy4k::kThreads, 0, st>>>(xn, E.hring, pos_d + (T - 1), Engine::kHRing, N);
+        E.snap_base = p0 + T - 1;
+        E.snap_rows = 1;
+    }
+}
+
+void Prompt::snaps_out() {
+    if (marks.empty()) return;
+    const auto& g = m->g;
+    const size_t tail_bytes = (size_t) kTail * 2 * (size_t) g.idx_dim * 4;
+    const bool whole = !later() && next == nullptr;   // every layer's state is this GPU's
+    for (size_t si = 0; si < marks.size(); ++si) {
+        uint8_t *sd = snap_devs[si], *host = marks[si].host;
+        // the tails as they are (a snapshot at a multiple of the pool reads none)
+        auto tail = [&](const Layer& l, size_t at) {
+            if (l.has_idx)
+                CK(cudaMemcpyAsync(sd + tail_off[at] - snap0, l.tail, tail_bytes, cudaMemcpyDeviceToDevice, st));
+        };
+        for (const Layer* l : ls) tail(*l, (size_t) l->il);
+        if (whole && m->has_mtp) tail(m->mtp, (size_t) g.n_layers);
+        if (later()) {
+            CK(cudaMemcpyAsync(host + snap0, sd, snap1 - snap0, cudaMemcpyDeviceToHost, st));
+            continue;
         }
-        // DFly's ring: it re-anchors after a restore (the MTP block's above)
+        // DFly's ring: it re-anchors after a restore (the MTP block's: head())
         if (E.hring && !(E.drafts_on && m->has_mtp))
-            CK(cudaMemcpyAsync(sd + hring_off, E.hring, (size_t) Engine::kHRing * N * 4, cudaMemcpyDeviceToDevice, st));
-        reinterpret_cast<int32_t*>(ck_host + snap_size)[0] = 0;
-        CK(cudaMemcpyAsync(ck_host, sd, snap_size, cudaMemcpyDeviceToHost, st));
-        copied = true;
-        E.add_snapshot(S, ck_host);
+            CK(cudaMemcpyAsync(sd + hring_off, E.hring, (size_t) Engine::kHRing * (size_t) g.n_embd * 4,
+                               cudaMemcpyDeviceToDevice, st));
+        reinterpret_cast<int32_t*>(host + snap_size)[0] = 0;   // (its header: no logits follow)
+        // (the second stage writes its layers' part)
+        const size_t s0 = next != nullptr ? next->p.snap0 : snap_size, s1 = next != nullptr ? next->p.snap1 : snap_size;
+        CK(cudaMemcpyAsync(host, sd, s0, cudaMemcpyDeviceToHost, st));
+        if (s1 < snap_size) CK(cudaMemcpyAsync(host + s1, sd + s1, snap_size - s1, cudaMemcpyDeviceToHost, st));
     }
-    if (copied) CK(cudaStreamSynchronize(st));
-    ++E.forwards;
-    if (trace) {
-        mark(5);
-        std::fprintf(stderr,
-                     "lamina: chunk of %d rows at %lld: %.0f ms; attention and indexer %.0f, routing %.0f, plan "
-                     "%.0f, experts %.0f, the rest %.0f\n",
-                     T, (long long) p0, ms_since(c0), ph[0], ph[1], ph[2], ph[3], ph[5]);
-    }
+    CK(cudaStreamSynchronize(st));
 }
 
 void Prompt::mtp_catch_up(int T, int64_t p0) {
@@ -707,8 +765,8 @@ void Prompt::front(Layer& l, int T, int64_t p0) {
     const int N = (int) g.n_embd, hc = (int) g.hc;
     if (l.eng >= 0) {
         const int ehn = (int) g.eng_heads(), edn = (int) g.eng_dim, w = ehn * edn;
-        hy4k::k_engram_rows<<<dim3(ehn, T), 128, 0, st>>>(erawc + (size_t) l.eng * eng_T * w, l.e_lnorm, evalidc, erows,
-                                                          ehn, edn, kEngramEps);
+        hy4k::k_engram_rows<<<dim3(ehn, T), 128, 0, st>>>(erawc + (size_t) (l.eng - e0) * eng_T * w, l.e_lnorm, evalidc,
+                                                          erows, ehn, edn, kEngramEps);
         for (int r0 = 0; r0 < T; r0 += kSub) {
             const int n = std::min(kSub, T - r0);
             q8(erows + (size_t) r0 * w, n, w, subq);
@@ -744,12 +802,12 @@ void Prompt::attend(Layer& l, int T, int64_t p0) {
         lin0 = (int) std::max<int64_t>(0, p0 - n_swa + 1);
         __half* rh = reinterpret_cast<__half*>(l.kv);   // a ring's rows are halves
         if (p0 > lin0) hy4p::k_copy_cells<<<(unsigned) (p0 - lin0), 64, 0, st>>>(rh, ring, lin, 0, lin0, lin0);
-        hy4k::k_kv_store<false>
-            <<<T, hy4k::kThreads, 0, st>>>(kva, l.kv_a_norm, lin, posc, 0, lin0, l.theta, g.eps, E.mr);
-        for (size_t si = 0; si < E.chunk_snaps.size() && !l.mtp; ++si) {   // the ring as of each snapshot's S
-            const int64_t S = E.chunk_snaps[si];
-            if (S <= pass_p0 || S < p0 || S >= p_end) continue;
-            __half* dst = reinterpret_cast<__half*>(snap_devs[si] + ring_off[(size_t) l.il]);
+        hy4k::k_kv_store<false><<<T, hy4k::kThreads, 0, st>>>(kva, l.kv_a_norm, lin, posc, 0, lin0, l.theta, g.eps, mr);
+        for (size_t si = 0; si < marks.size() && !l.mtp; ++si) {   // the ring as of each snapshot's S
+            const int64_t S = marks[si].at;
+            // (at a sub-chunk's end: the next one's, but for the chunk's last)
+            if (S <= pass_p0 || S < p0 || S > p_end || (S == p_end && S < pass_p0 + eng_T)) continue;
+            __half* dst = reinterpret_cast<__half*>(snap_devs[si] + ring_off[(size_t) l.il] - snap0);
             const int64_t a = std::max<int64_t>(0, S - ring);
             if (a < lin0)   // the oldest from the ring (still the chunk's predecessor's)
                 hy4p::k_copy_cells<<<(unsigned) (lin0 - a), 64, 0, st>>>(rh, ring, dst, ring, (int) a, 0);
@@ -760,12 +818,14 @@ void Prompt::attend(Layer& l, int T, int64_t p0) {
         hy4p::k_copy_cells<<<(unsigned) (p_end - pa), 64, 0, st>>>(lin, 0, rh, ring, (int) pa, lin0);
     } else {
         (l.kv_q8 ? hy4k::k_kv_store<true> : hy4k::k_kv_store<false>) <<<T, hy4k::kThreads, 0, st>>>(
-            kva, l.kv_a_norm, l.kv, posc, 0, 0, l.theta, g.eps, E.mr);
+            kva, l.kv_a_norm, l.kv, posc, 0, 0, l.theta, g.eps, mr);
         indexer(l, T, p0);
         if (const int sl = m->dfly.on ? E.dfly_slot(l.il) : -1; sl >= 0) {   // DFly reads it: the last row's picks
-            CK(cudaMemcpyAsync(E.snap_cells + (size_t) sl * kMaxT * g.idx_top_k, cells + (size_t) (T - 1) * g.idx_top_k,
-                               (size_t) g.idx_top_k * 4, cudaMemcpyDeviceToDevice, st));
-            CK(cudaMemcpyAsync(E.snap_n + (size_t) sl * kMaxT, ncells + (T - 1), 4, cudaMemcpyDeviceToDevice, st));
+            CK(cudaMemcpyAsync((later() ? pick_cells : E.snap_cells) + (size_t) sl * kMaxT * g.idx_top_k,
+                               cells + (size_t) (T - 1) * g.idx_top_k, (size_t) g.idx_top_k * 4,
+                               cudaMemcpyDeviceToDevice, st));
+            CK(cudaMemcpyAsync((later() ? pick_n : E.snap_n) + (size_t) sl * kMaxT, ncells + (T - 1), 4,
+                               cudaMemcpyDeviceToDevice, st));
         }
     }
     const float scale = 1.0f / sqrtf((float) g.k_head);
@@ -774,7 +834,7 @@ void Prompt::attend(Layer& l, int T, int64_t p0) {
     for (int h0 = 0; h0 < H; h0 += kG) {
         dense(l.q_b, qrq, T, qg, kG * g.k_head, (size_t) h0 * g.k_head);
         hy4k::k_rope_norm<<<dim3(kG, T), 32, 0, st>>>(qg, kG, (int) g.k_head, (int) g.nope(), (int) g.n_rot, posc, 0,
-                                                      l.theta, E.mr);
+                                                      l.theta, mr);
         q8(qg, (int64_t) kG * T, g.nope(), hdq, 8, hids, g.k_head);
         MMQ::Product kb;
         kb.w = l.k_b.d + (size_t) h0 * kb_bytes;
@@ -791,7 +851,7 @@ void Prompt::attend(Layer& l, int T, int64_t p0) {
         kb.max_rows = T;
         kb.dst = ql;
         kb.ld_dst = hy4k::kLatent;
-        devs[0].mmq->run(kb, st);
+        me().mmq->run(kb, st);
         if (l.swa)
             hy4p::k_attn_prompt<false><<<T, hy4p::kAttnThreads, sizeof(hy4p::AttnSmem), st>>>(
                 ql, qg, lin, nullptr, nullptr, 0, posc, n_swa, lin0, l.sinks + h0, scale);
@@ -808,7 +868,7 @@ void Prompt::attend(Layer& l, int T, int64_t p0) {
         vb.expert_bytes = vb_bytes;
         vb.dst = qg;
         vb.ld_dst = g.v_head;
-        devs[0].mmq->run(vb, st);
+        me().mmq->run(vb, st);
         dense(l.gate, xq, T, gt, kG * g.v_head, (size_t) h0 * g.v_head);
         const int64_t n_o = (int64_t) T * kG * g.v_head;
         hy4k::k_gate_mul<<<blocks(n_o), hy4k::kThreads, 0, st>>>(qg, gt, n_o);
@@ -824,7 +884,7 @@ void Prompt::indexer(Layer& l, int T, int64_t p0) {
     const int N = (int) g.n_embd, ih = (int) g.idx_heads, idd = (int) g.idx_dim, pool_n = (int) g.idx_pool;
     dense(l.iq_b, qrq, T, iq);
     hy4k::k_rope_norm<<<dim3(ih, T), 32, 0, st>>>(iq, ih, idd, idd - (int) g.n_rot, (int) g.n_rot, posc, 0, l.theta,
-                                                  E.mr);
+                                                  mr);
     dense(l.ik, xq, T, ik);
     hy4k::k_rms<<<T, 128, 0, st>>>(ik, idd, l.ik_norm, ik, idd, idd, g.eps);
     q8(ik, T, idd, ikq);
@@ -835,7 +895,7 @@ void Prompt::indexer(Layer& l, int T, int64_t p0) {
     if (g_b > g_a)
         hy4p::k_pool_chunk<<<(unsigned) (g_b - g_a), idd, 0, st>>>(iv, ig, l.tail, kTail, (int) p0, (int) g_a, idd,
                                                                    pool_n, l.ape, l.ipool_norm, g.eps, l.theta,
-                                                                   (int) g.n_rot, l.pooled, E.mr);
+                                                                   (int) g.n_rot, l.pooled, mr);
     const int keep = std::min(T, kTail);
     hy4k::k_tail_store<<<keep, 128, 0, st>>>(iv + (size_t) (T - keep) * idd, ig + (size_t) (T - keep) * idd, l.tail,
                                              posc + (T - keep), kTail, idd);
@@ -905,13 +965,14 @@ void Prompt::enqueue(MoeDev& d, Layer& l, int T, int hf, int r0) {
     const auto& g = m->g;
     const int Ld = (int) g.n_latent;
     const DevPlan& dp = ps[hf].plan.plans[(size_t) d.gi];
-    lamina::core::OnDevice ds(d.dev, d.gi > 0);
+    const bool remote = d.gi != own;
+    lamina::core::OnDevice ds(d.dev, remote);
     int32_t* plan_h = hf ? d.plan_h2 : d.plan_h;
-    float* acc = d.gi > 0 ? d.acc : d.acc + (size_t) r0 * Ld;   // a tier's from its row 0 (a half at a time)
+    float* acc = remote ? d.acc : d.acc + (size_t) r0 * Ld;   // a tier's from its row 0 (a half at a time)
     std::memcpy(plan_h, dp.P.data(), dp.P.size() * 4);
     CK(cudaMemcpyAsync(d.plan, plan_h, dp.P.size() * 4, cudaMemcpyHostToDevice, d.st));
     CK(cudaMemsetAsync(acc, 0, (size_t) T * Ld * 4, d.st));
-    if (d.gi > 0) CK(cudaMemcpyAsync(d.tq, hf ? tq_h2 : tq_h, MMQ::q8_bytes(T, Ld), cudaMemcpyHostToDevice, d.st));
+    if (remote) CK(cudaMemcpyAsync(d.tq, hf ? tq_h2 : tq_h, MMQ::q8_bytes(T, Ld), cudaMemcpyHostToDevice, d.st));
     const size_t n_batch_groups = dp.groups.size() - (size_t) dp.n_slot_groups;
     for (size_t gi = n_batch_groups; gi < dp.groups.size(); ++gi) run_group(d, l, T, dp.groups[gi], acc);
     for (size_t b = 0; b < dp.batches.size(); ++b) {
@@ -919,14 +980,14 @@ void Prompt::enqueue(MoeDev& d, Layer& l, int T, int hf, int r0) {
         const int buf = (int) (b % 2);
         CK(cudaStreamWaitEvent(d.cst, d.used[buf], 0));
         for (size_t j = 0; j < bt.experts.size(); ++j)
-            CK(cudaMemcpyAsync(d.stage[buf] + j * l.stride, l.blob[(size_t) bt.experts[j]], l.fmt.bytes,
+            CK(cudaMemcpyAsync(d.stage[buf] + j * l.stride, home(l).blob[(size_t) bt.experts[j]], l.fmt.bytes,
                                cudaMemcpyHostToDevice, d.cst));
         CK(cudaEventRecord(d.copied[buf], d.cst));
         CK(cudaStreamWaitEvent(d.st, d.copied[buf], 0));
         for (int gi = bt.g0; gi < bt.g1; ++gi) run_group(d, l, T, dp.groups[(size_t) gi], acc);
         CK(cudaEventRecord(d.used[buf], d.st));
     }
-    if (d.gi > 0) {   // the sums out (as halves: sum_f16)
+    if (remote) {   // the sums out (as halves: sum_f16)
         if (sum_f16) {
             __half* a16 = d.acc16;
             hy4p::k_to_half<<<blocks((int64_t) T * Ld), hy4k::kThreads, 0, d.st>>>(acc, a16, (int64_t) T * Ld);
@@ -968,10 +1029,13 @@ void Prompt::shared_expert(Layer& l, int ts, float* out) {
 void Prompt::finish_moe(Layer& l, int T, int r0, int hf) {
     const auto& g = m->g;
     const int N = (int) g.n_embd, hc = (int) g.hc, Ld = (int) g.n_latent;
-    MoeDev& d0 = devs[0];
+    MoeDev& d0 = me();
     float* acc = d0.acc + (size_t) r0 * Ld;
-    for (size_t d = 1; d < devs.size(); ++d) {
-        CK(cudaStreamWaitEvent(st, hf ? devs[d].done2 : devs[d].done, 0));
+    for (size_t d = 0; d < devs.size(); ++d) {
+        if ((int) d == own) continue;
+        const cudaEvent_t done = hf ? devs[d].done2 : devs[d].done;
+        if (paired()) CK(lamina::core::wait_event(done));
+        else CK(cudaStreamWaitEvent(st, done, 0));
         const size_t esz = sum_f16 ? 2 : 4;
         uint8_t* dst = reinterpret_cast<uint8_t*>(tmp) + (size_t) r0 * Ld * 4;
         CK(cudaMemcpyAsync(dst, reinterpret_cast<const uint8_t*>(devs[d].acc_h) + (size_t) r0 * Ld * esz,

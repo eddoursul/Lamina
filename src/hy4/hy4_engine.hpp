@@ -173,6 +173,13 @@ struct CopyQueue {
 };
 
 struct Prompt;
+struct Stage;
+
+/// A snapshot of the state inside a prompt chunk: its position and the checkpoint buffer (pinned) it goes to
+struct Mark {
+    int64_t at = 0;
+    uint8_t* host = nullptr;
+};
 
 struct Engine {
     Model* m = nullptr;
@@ -253,6 +260,7 @@ struct Engine {
         const char* v = std::getenv("LAMINA_HY4_ROUTE_DUMP");
         return v ? std::fopen(v, "wb") : nullptr;
     }();
+    std::mutex route_mu;   // (a prompt's two stages route at once)
     void dump_route(int32_t kind, int32_t layer, int32_t rows, const int32_t* ids_);
     static constexpr const char* kPhaseNames[kPhases] = {"the embedding",
                                                          "Engram",
@@ -300,7 +308,7 @@ struct Engine {
     int64_t pos() const { return (int64_t) seq.size(); }
 
     // ---- the K/V grown with the context: the sparse layers' cells mapped up to kv_mapped (a multiple of kKvStep), the
-    // physical chunks taken from the free VRAM above kReserve, else from the main GPU's slots (shrink_main)
+    // physical chunks taken from the free VRAM above kReserve, else from the main GPU's slots (shrink_slots)
     bool elastic = true;
     bool kv_q8 = false;   // --kv q8_0: the sparse layers' cells in q8_0 rows (Layer::kv_q8)
     static constexpr int64_t kKvStep = 16384;
@@ -334,37 +342,41 @@ struct Engine {
     cudaEvent_t ev_moe = nullptr, ev_mtp = nullptr;   // the MoE block's routing event: ev (the decode's), ev_mtp
     ~Engine();
     // ---- the K/V's growth: the chunks the sparse layers' ranges need, from free VRAM or the main GPU's slots
-    int s_max = 0;   // the main GPU's slots at the start
     /// Chunks the sparse layers' ranges need mapped for `cells` cells that they do not have
     int64_t kv_need(int64_t cells) const;
     /// Room for `cells` cells (a step at a time): chunks from the free VRAM above the reserve, then the main GPU's
     /// slots'.  The GPU is idle first (its slots may be read).
     void ensure(int64_t cells);
-    /// The main GPU's slots fewer by enough for `chunks` chunks: each MoE layer keeps its most used residents in the
-    /// slots that stay (moved down there), the others go; the chunks past the slots that stay go to `spare`.
-    void shrink_main(int64_t chunks);
+    // ---- a GPU's slots lending their VRAM: the main GPU's (elastic) and those of the tiers in lend_tiers.  Each
+    // function works on GPU `gi` of `gpus`, whichever device is current.
+    std::vector<int> lend_tiers;                                  // the tiers (devices) whose slots can lend
+    static constexpr size_t kTierReserve = (size_t) 1280 << 20;   // a tier's VRAM left free
+    lamina::core::VmmPool& spare_of(int gi) { return gi == 0 ? spare : *gpus[(size_t) gi].spare; }
+    size_t reserve_of(int gi) const { return gi == 0 ? kReserve : kTierReserve; }
+    /// Its slots fewer by enough for `chunks` chunks: each MoE layer keeps its most used residents in the slots that
+    /// stay (moved down there), the others go; the chunks past the slots that stay go to its spare ones.
+    void shrink_slots(int gi, int64_t chunks);
     /// the layers whose experts the main GPU's slots hold (a slot a layer given up is this many slots)
     int lent_layers() const;
-    /// n chunks for a buffer the prompt path maps for a while: the spare ones, the free VRAM above kReserve (new
-    /// chunks), the rest from the main GPU's last slots (shrink_main puts theirs in spare)
-    bool lend_chunks(int64_t n);
-    /// The main GPU's residents before a lend (lend_chunks), and the copies that put the ones it displaced back into
-    /// the slots that came back (queue_restore), served by pump ahead of the plan's
-    std::vector<std::vector<int32_t>> lent_from;
-    std::vector<Planned> restore;
-    size_t restore_next = 0;
-    /// The residents a lend displaced, queued back into the main GPU's empty slots (the most used first): the state the
-    /// answer had before the prompt, not the prompt's routing's
-    int queue_restore();
-    /// The chunks the main GPU's slots of every layer lack for n slots a layer
-    int64_t slot_chunks_lacking(int n) const;
-    /// The main GPU's slots up to s2 a layer, their chunks the spare ones first, else new: they come back empty, the
-    /// mover's next plan fills them.  A map that fails leaves every layer at the count it had (what it mapped stays,
-    /// for a later growth).
-    void grow_slots(int s2);
-    /// The main GPU's slots back toward s_max from the spare chunks and the free VRAM above kReserve (after the prompt
-    /// path's lent buffers went)
-    void slots_back();
+    /// n chunks for a buffer the prompt path maps for a while: the spare ones, the free VRAM above the reserve (new
+    /// chunks), the rest from its last slots (shrink_slots puts theirs in the spare ones)
+    bool lend_chunks(int gi, int64_t n);
+    /// The residents a lend displaced, queued back into its empty slots (the most used first): the state the answer had
+    /// before the prompt, not the prompt's routing's
+    int queue_restore(int gi);
+    /// The chunks its slots of every layer lack for n slots a layer
+    int64_t slot_chunks_lacking(int gi, int n) const;
+    /// Its slots up to s2 a layer, their chunks the spare ones first, else new: they come back empty, the mover's next
+    /// plan fills them.  A map that fails leaves every layer at the count it had (what it mapped stays, for a later
+    /// growth).
+    void grow_slots(int gi, int s2);
+    /// Its slots back toward s_max from the spare chunks and the free VRAM above the reserve (after the prompt path's
+    /// lent buffers went)
+    void slots_back(int gi);
+    /// "the main GPU's", "GPU 2's": for the log
+    std::string whose(int gi) const {
+        return gi == 0 ? "the main GPU's" : "GPU " + std::to_string(gpus[(size_t) gi].dev) + "'s";
+    }
     /// After a request: the K/V's chunks past what the state needs (two steps of room) go back to the main GPU's slots,
     /// which come back empty (the rebalance fills them); chunks no slot takes are freed.
     void relax();
@@ -372,29 +384,25 @@ struct Engine {
     // ---- a prompt part: chunks through the prompt path (`prompt`, when it is set up and the part has chunk_min
     // tokens or more: pieces as even as chunk_cap allows), else forwards of kMaxT rows
     Prompt* prompt = nullptr;
+    Stage* stage = nullptr;   // --prompt-split: its second stage
     int64_t chunk_cap = 0, chunk_min = 0;
     // --prefill-pass: a part of two chunks or more in chunks of up to pass_cap rows while the prompt path has their
     // buffers (Prompt::pass_begin; pass_end after the part gives them back)
     int64_t pass_cap = 0;
     /// A read's checkpoints (the conversation cache's, Serve): at each multiple of snap_every it passes and at the
     /// places in `wanted` (ascending); take(p, filled) hands one over - `filled` the buffer a snapshot inside a chunk
-    /// went to (Prompt::run, add_snapshot), null: the state now, at p == pos(); buffer() a pinned checkpoint buffer
-    /// for a snapshot inside a chunk (null: none)
+    /// went to (Mark), null: the state now, at p == pos(); buffer() a pinned checkpoint buffer for a snapshot inside a
+    /// chunk (null: none)
     struct Snaps {
         std::vector<int64_t> wanted;
         std::function<void(int64_t, void*)> take;
         std::function<void*()> buffer;
         bool wants(int64_t p) const { return std::find(wanted.begin(), wanted.end(), p) != wanted.end(); }
     };
-    int64_t snap_every = 8192;          // --prompt-cache-every (this path's default)
-    std::vector<int64_t> chunk_snaps;   // the snapshots inside the next chunk: the multiples of snap_every, `wanted`'s
-    std::vector<std::pair<int64_t, void*>> inside;   // the chunk's snapshots taken and their buffers, until it ends
+    int64_t snap_every = 8192;   // --prompt-cache-every (this path's default)
     /// n tokens into the state; `on(done)` after each piece (false: stop there); `snaps`: the read's checkpoints
     /// (null: none taken).  Returns the logits row of the last token (host_logits), -1 when stopped first.
     int feed(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on, const Snaps* snaps = nullptr);
-    /// A snapshot taken inside a chunk at `p` (Prompt::run) into `buf`, Snaps::buffer()'s, laid out as state_out lays
-    /// a checkpoint out: for Snaps::take once the chunk has run
-    void add_snapshot(int64_t p, void* buf) { inside.emplace_back(p, buf); }
 
     // ---- the state the conversation cache keeps (Cache, Serve).  The sparse layers' cells and the pooled keys are by
     // position: what a shorter state keeps is already right, and a parked conversation keeps a copy of them
@@ -678,10 +686,19 @@ struct Engine {
         std::deque<SlotMove> moves;
         std::vector<cudaEvent_t> free_ev;
         std::unique_ptr<CopyQueue> mover;
-        double h2d_gbps = 6.0;          // its copies from the arena (the slots'
-                                        // first fill), for the copies kept in flight
-        std::vector<Planned> backlog;   // the last plan's moves for it, the largest
-                                        // gain first; `next` the first not started
+        double h2d_gbps = 6.0;   // its copies from the arena (the slots'
+                                 // first fill), for the copies kept in flight
+        // slots that lend their chunks (lend_chunks): how many at the start, and the residents a lend displaced, by
+        // layer, then as copies back into the slots that returned (queue_restore), which pump() serves ahead of the
+        // plan
+        int s_max = 0;
+        std::vector<std::vector<int32_t>> lent_from;
+        std::vector<Planned> restore;
+        size_t restore_next = 0;
+        std::unique_ptr<lamina::core::VmmPool> spare;   // a tier's chunks out of every range (the main GPU's:
+                                                        // Engine::spare)
+        std::vector<Planned> backlog;                   // the last plan's moves for it, the largest
+                                                        // gain first; `next` the first not started
         size_t next = 0;
     };
     std::vector<Gpu> gpus;                    // [0]: the main GPU
@@ -779,6 +796,20 @@ using lamina::program::argmax_row;
 namespace MMQ = lamina::prefill::mmq;
 constexpr size_t kQ8Block = 144;   // bytes of a q8_1 block of MMQ's layout (128 values)
 
+/// Buffers planned one by one, then carved from one address range of the current GPU whose chunks are mapped only while
+/// a prompt uses them
+struct LentRange {
+    std::vector<std::pair<void**, size_t>> plan;
+    std::unique_ptr<lamina::core::VmmRange> vm;   // null: no addresses reserved
+    template <class T> void add(T*& p, size_t n) {
+        plan.emplace_back(reinterpret_cast<void**>(&p), (std::max<size_t>(n * sizeof(T), 256) + 511) / 512 * 512);
+    }
+    /// The addresses reserved and every planned pointer set to its place there
+    bool make();
+    /// The chunks the plan takes
+    int64_t chunks() const;
+};
+
 /// A GPU's share of a prompt chunk's routed experts: the entries of the experts in its slots and, on the streaming GPU,
 /// of the experts no GPU holds (copied from the arena into two staging buffers in turn); their rows summed per token
 /// into `acc`, which a tier hands to the main GPU through pinned memory.
@@ -807,6 +838,20 @@ struct MoeDev {
 struct Prompt {
     Engine& E;
     Model* m = nullptr;
+    // ---- its GPU's place in Engine::gpus and in `devs` (0: the main one) and the layers it runs: the model's, or a
+    // second stage's copies of them, whose weights and caches are on that GPU (Stage)
+    int own = 0;
+    std::vector<Layer*> ls;
+    std::vector<Layer> copies;
+    Stage* next = nullptr;   // the stage that takes this one's rows, while a part runs in two
+    bool later() const { return own != 0; }
+    /// A part runs in two stages: each GPU's streams then wait for the other's, so the host queues what waits for
+    /// another GPU's work once that has ended (WDDM starts nothing behind two such rounds)
+    bool paired() const { return later() || next != nullptr; }
+    MoeDev& me() { return devs[(size_t) own]; }
+    /// The model's layer: its experts' slots, blobs and counts
+    Layer& home(Layer& l) { return later() ? m->layers[(size_t) l.il] : l; }
+    void all_layers();
     int cap = 0;    // rows a chunk's dense steps take at once (a sub-chunk of a pass)
     int pass = 0;   // rows the MoE takes at once (--prefill-pass; cap when off): a chunk's rows
     // a sub-chunk's views of the pass's buffers (front, attend, indexer, dense_ffn): its streams, post weights,
@@ -815,6 +860,7 @@ struct Prompt {
     int32_t* posc = nullptr;
     uint8_t* erawc = nullptr;
     int eng_T = 0, hids_T = -1;
+    int e0 = 0, e1 = 0;   // the Engram modules whose rows it holds
     // the main GPU's buffers a chunk's MoE and streams take whole: --prefill's rows (base, kept), the pass's (lent:
     // allocated by pass_begin for a part, freed by pass_end); the running set in the members below
     struct Bufs {
@@ -824,20 +870,30 @@ struct Prompt {
         int32_t *ids = nullptr, *tok_d = nullptr, *pos_d = nullptr;
     };
     Bufs base, lent;
-    // fr: the prompt path's own buffers on the main GPU, one VMM range (lend_base: --prefill-lend), planned by lalloc
-    // while init runs, made by base_commit; base_give lends its
-    // chunks to the main GPU's slots, base_take maps them back
+    // buffers whose chunks the slots lend, a range a GPU of `devs`: a second stage's, all of them, mapped for a part
+    // (Stage::begin); --prefill-lend's (lend_base), the main GPU's alone, lent to the slots by base_give, back by
+    // base_take
+    std::vector<LentRange> ranges;
     bool lend_base = false;
-    std::vector<std::pair<void**, size_t>> lend_plan;
-    std::unique_ptr<lamina::core::VmmRange> base_vm;
     bool base_mapped = true;
+    /// A buffer on its GPU
     template <class T> void lalloc(T*& p, size_t n) {
-        if (!lend_base) {
-            p = dalloc<T>(n);
-            return;
-        }
-        lend_plan.emplace_back(reinterpret_cast<void**>(&p), (std::max<size_t>(n * sizeof(T), 256) + 511) / 512 * 512);
+        if (lend_base || later()) ranges[(size_t) own].add(p, n);
+        else p = dalloc<T>(n);
     }
+    /// A buffer of GPU d's share of the experts (d current)
+    template <class T> void dev_alloc(size_t d, T*& p, size_t n) {
+        if (later()) ranges[d].add(p, n);
+        else p = dalloc<T>(n);
+    }
+    // a second stage's: its layers' weights (weights_from: the main GPU's; weights_at: where the layers' pointers are),
+    // DFly2's picks of its layers (as
+    // Engine::snap_cells) and the positions of pictures' cells
+    uint8_t* weights = nullptr;
+    const uint8_t *weights_from = nullptr, *weights_at = nullptr;
+    size_t weights_bytes = 0;
+    int32_t *pick_cells = nullptr, *pick_n = nullptr, *mrope = nullptr;
+    hy4k::MRope mr;
     void base_commit();
     /// Between prompts (an answer N tokens long): the buffers' chunks to the main GPU's slots, which grow into them
     void base_give();
@@ -884,13 +940,15 @@ struct Prompt {
     std::unique_ptr<EngramReads> reads;
     std::vector<cudaEvent_t> eng_in;   // [Engram module]: its rows on the main GPU
     std::vector<MoeDev> devs;          // [0] the main GPU, then the tiers in Engine::gpus' order
-    // the snapshots inside a chunk (Engine::chunk_snaps, one buffer each): their bytes on the main GPU as state_out()
+    std::vector<Mark> marks;           // the running chunk's snapshots
+    // the snapshots inside a chunk (`marks`, one buffer each): their bytes on its GPU as state_out()
     // lays them out, each window layer's ring at ring_off[il], each indexer layer's tail at tail_off[il] (of the cache
     // layers, the MTP block's at [n_layers]), the drafters' ring at hring_off
     std::vector<uint8_t*> snap_devs;
     bool snap_dev_failed = false;   // (more_snap_dev's note given)
     std::vector<size_t> ring_off, tail_off;
     size_t hring_off = 0, snap_size = 0;
+    size_t snap0 = 0, snap1 = 0;   // the bytes that a second stage's layers fill (its buffers hold those alone)
     size_t stage_bytes = 0;
     bool ok = false;
     double ms_moe = 0, ms_copy = 0;
@@ -906,6 +964,15 @@ struct Prompt {
     /// false (with a note) where MMQ cannot run one of the model's products.
     bool init(int rows, const std::vector<int>& tier_devs, int pass_rows = 0);
 
+    /// A second stage's: layers l0 .. on GPU `card` of `devs` (current), its buffers in `ranges`; the sizes and the
+    /// streaming GPU are the first stage's
+    bool init_stage(const Prompt& first, int card, size_t l0, const std::vector<int>& tier_devs);
+    size_t fixed_plan = 0;   // the buffers of ranges[own] that every part has; the cells' follow
+    /// A second stage's caches of n cells planned behind its other buffers
+    void plan_cells(int64_t n);
+    /// Its layers' weights where ranges[own] now has them
+    void place_weights();
+
     /// init's check of every product a chunk runs: MMQ takes its type and rows (false, said: it does not)
     bool products_fit() const;
 
@@ -918,11 +985,12 @@ struct Prompt {
     bool snapshot_layout();
 
     /// init's GPUs' shares of the routed experts: the main GPU's, then each tier's (streams, events, MMQ, buffers)
-    void make_devs(const std::vector<int>& tier_devs);
+    void make_devs(const std::vector<int>& all);
 
     /// The GPU that streams the experts no GPU holds (the one whose link copies fastest) with its staging buffers,
     /// every GPU's work done; the link's rate (0: one GPU)
     double place_streamer();
+    void staging_buffers();
 
     /// The prompt attention's shared memory: its kernels' limit raised
     void attention_smem();
@@ -935,6 +1003,10 @@ struct Prompt {
     /// The lent set's buffers' bytes, in Bufs' order (each rounded to 512 in the allocation)
     std::vector<size_t> lent_sizes() const;
     size_t lent_total() const;
+    /// The chunks pass_begin takes for a part of n tokens
+    int64_t pass_chunks(int64_t n) const {
+        return lent_vm && !lent_live && n >= 2 * (int64_t) cap ? lent_vm->chunks() : 0;
+    }
     /// The pass's buffers for a part, mapped from the chunks the main GPU's last slots give up (Engine::lend_chunks)
     /// and its free VRAM; false: no VMM or too few slots (the part runs in --prefill's chunks)
     bool pass_begin();
@@ -947,14 +1019,40 @@ struct Prompt {
     void q8(const float* x, int64_t rows, int64_t cols, uint8_t* out, int type = GgmlType::Q8_0,
             const int32_t* map = nullptr, int64_t ld = 0);
 
+    /// The snapshots a chunk takes at `at` (ascending) with their checkpoint buffers from `snaps`: those no device or
+    /// checkpoint buffer is left for are not taken
+    std::vector<Mark> marks_for(std::vector<int64_t> at, const Engine::Snaps* snaps);
     /// A chunk that holds wanted snapshots beside its multiples of snap_every: their buffers more, of the VRAM the
-    /// slots leave (the GPU's plan stays as it is; a buffer kept for the chunks after); one with no buffer is not taken
-    void more_snap_devs();
+    /// slots leave (the GPU's plan stays as it is; a buffer kept for the chunks after); one with no buffer leaves `at`
+    void more_snap_devs(std::vector<int64_t>& at);
 
-    /// T rows (tokens toks at positions pos() ..) through the model; the last row's logits into the engine's logits
-    /// row 0; the snapshots inside the chunk (Engine::chunk_snaps) into `snaps`' buffers.
-    /// The `T_next` tokens after them (0: none) are the chunk expected next: their Engram rows are read ahead.
-    void run(const int32_t* toks, int T, int T_next, const Engine::Snaps* snaps);
+    /// T rows (tokens toks at positions pos() ..) through the model, or through this stage's layers and on to the next;
+    /// in one stage the last row's logits into the engine's logits row 0; the snapshots inside the chunk into `at`'s
+    /// buffers.  The `T_next` tokens after them (0: none) are the chunk expected next: their Engram rows are read
+    /// ahead.
+    void run(const int32_t* toks, int T, int T_next, const std::vector<Mark>& at);
+    /// A second stage's chunk: `toks` holds `before` tokens before it, its T and the T_next after them
+    void run_stage(const std::vector<int32_t>& toks, int before, int T, int T_next, int64_t p0,
+                   const std::vector<Mark>& at);
+    /// The chunk's positions and Engram's flags of its tokens onto the GPU
+    void rows_in(const int32_t* toks, int T, int64_t p0);
+    /// The chunk through the layers, in two halves of sub-chunks where that overlaps them
+    void chunk_layers(int T, int64_t p0);
+    /// A sub-chunk's streams into X, before the first layer: the embeddings, or the stage before's
+    void enter(int r0, int ts, int sub, int T, int64_t p0);
+    /// Rows [r0, r0 + n) are through the last layer
+    void leave(int r0, int n, int sub);
+    /// The head over the last row of a chunk of T at p0, whose streams are at Xl; with the MTP block kept up its
+    /// catch-up
+    void head(const float* Xl, int T, int64_t p0);
+    /// The chunk's snapshots to their checkpoint buffers, its layers' part
+    void snaps_out();
+    // what its chunks routed, by holder, and waited for the table, until count() adds them to the engine's (the stages'
+    // threads each their own)
+    int64_t n_entries = 0;
+    std::vector<int64_t> n_held;
+    double ms_table = 0;
+    void count();
 
     /// Engram module e's rows of the chunk's T tokens to the main GPU, once they are read
     void engram_in(int e, int T);

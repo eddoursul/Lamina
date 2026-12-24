@@ -50,6 +50,14 @@ uint8_t* WeightArena::take(uint64_t bytes) {
     return r->r.base() + at;
 }
 
+const uint8_t* WeightArena::next() const {
+    int dev = 0;
+    LAMINA_CK(cudaGetDevice(&dev));
+    const auto r = ranges_.find(dev);
+    if (r == ranges_.end() || !r->second->on) return nullptr;
+    return r->second->r.base() + (r->second->used + kWeightAlign - 1) / kWeightAlign * kWeightAlign;
+}
+
 uint8_t* WeightArena::copy(const void* src, uint64_t n, uint64_t tail) {
     uint8_t* d = take(n + tail);
     if (n > 0) LAMINA_CK(cudaMemcpy(d, src, n, cudaMemcpyHostToDevice));
