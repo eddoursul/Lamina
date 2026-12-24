@@ -27,23 +27,29 @@ public:
     /// MMVQ does not take, not [n_in, rows] with 1 to INT_MAX rows of whole 256-value super-blocks, or its bytes past
     /// its file's end; empty when it does (lamina check asks it too).
     static std::string problem(const lamina::GgufModel& model, int64_t n_in);
+    /// The bytes held
     uint64_t weight_bytes() const { return bytes_; }
     bool loaded() const { return weights_.get() != nullptr; }
     /// The GGUF blocks, for the verify window's multi-column head.
     const void* weights() const { return weights_.get(); }
     int type() const { return type_; }
     /// Bytes of one vocabulary row.
-    size_t row_bytes() const { return n_out_ > 0 ? (size_t) (bytes_ / (uint64_t) n_out_) : 0; }
-    /// The rows held: all of the vocabulary, or the first ones after keep_rows.
+    size_t row_bytes() const { return row_bytes_; }
+    /// The rows of the product: all of the vocabulary, or the first ones after keep_rows.
     int64_t rows() const { return n_out_; }
-    /// Keeps rows [0, rows) (the rest of the head runs on another GPU: split_head.hpp) and frees the others' VRAM.
-    bool keep_rows(int64_t rows, std::string& err);
+    /// Keeps rows [0, rows) (the rest of the head runs on another GPU: split_head.hpp) and, behind them, those of the
+    /// tokens `more` past them (a drafter's: place()), and frees the others' VRAM.
+    bool keep_rows(int64_t rows, const std::vector<int32_t>& more, std::string& err);
+    /// Where token `id`'s row lies among those at weights(); -1: not held
+    int64_t place(int32_t id) const;
 
 private:
     DeviceBuffer weights_;
     uint64_t bytes_ = 0;
+    size_t row_bytes_ = 0;
     int n_out_ = 0;
     int type_ = -1;
+    std::vector<int32_t> past_;   // the tokens of the rows held behind the first n_out_, ascending
 };
 
 /// The head's rows of format `type` at `weights` (`rows` of them) over T input rows `x` of n_in floats, each row's pick

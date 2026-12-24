@@ -2,7 +2,7 @@
 // against the head's product (native_mmvq, bf16_gemv_fp32_mmvf_multi) on synthetic Q6_K, Q8_0, Q4_0 and BF16 heads:
 // with one row's logit clearly ahead (the activations lean on its weights), the pick is the exact argmax and the
 // probability within 0.05 of the exact one, 0.1 for Q4_0 (the copy's terms for the rows it does not rescore); every
-// launch repeats bitwise.  The rows gathered (a token's id apart from its row) or a whole head's, found by their ids.
+// launch repeats bitwise.  The rows gathered (a token's id apart from its row), a whole head's or part of one.
 // Heads of 40,525 rows (a draft subset), 49,184 (6,148 candidates: 13 for some of the 512 rescoring warps) and 106,299
 // (upstream's CJK subset) of 2,560 values, then the models' other widths; the copy's top-1 and the exact head timed.
 //
@@ -134,33 +134,43 @@ std::vector<uint8_t> random_head(int type, int rows, size_t row_bytes, std::mt19
     return h;
 }
 
+/// Where the draft's rows lie: alone, one after another; in a whole head, each at its token; in the part of a head that
+/// one GPU keeps, the last ones behind the others, away from their tokens
+enum class Head { Rows, Whole, Part };
+constexpr const char* kHeadNames[] = {"", " in a whole head", " in part of a head"};
+
 struct Case {
     int type;
     const char* name;
     int rows, width;
-    bool by_id;   // the rows a whole head's, found by their ids
+    Head head;
 };
 
 int run(const Case& c) {
     using namespace lamina::kernels;
     K = c.width;
-    const int ROWS = c.rows, HEAD = c.by_id ? ROWS + ROWS / 4 : ROWS, type = c.type;
+    const int ROWS = c.rows, HEAD = c.head == Head::Rows ? ROWS : ROWS + ROWS / 4, type = c.type;
     std::mt19937 rng(type * 7919 + ROWS + K);
     const size_t rb = type == GgmlType::BF16 ? (size_t) K * 2 : native_mmvq_weight_bytes(type, K, 1);
     const std::vector<uint8_t> hw = random_head(type, HEAD, rb, rng);
-    // the rows' tokens: the head's first ones and the last ROWS / 8 of it, or (gathered) 3 r + 1
-    std::vector<int32_t> hmap(ROWS);
+    // the rows' places: one after another, or the head's first ones and the last ROWS / 8 of it; and their tokens
+    std::vector<int32_t> place(ROWS), hmap(ROWS);
     const int first = ROWS - ROWS / 8;
-    for (int i = 0; i < ROWS; ++i) hmap[i] = !c.by_id ? 3 * i + 1 : i < first ? i : HEAD - ROWS + i;
+    for (int i = 0; i < ROWS; ++i) {
+        place[i] = c.head == Head::Rows || i < first ? i : HEAD - ROWS + i;
+        hmap[i] = c.head == Head::Rows ? 3 * i + 1 : c.head == Head::Whole || i < first ? place[i] : place[i] + ROWS;
+    }
     cudaStream_t st;   // native_mmvq takes an explicit stream
     CK(cudaStreamCreate(&st));
     void *w, *copy, *scratch, *xq;
     float *dx, *logits, *prob;
-    int32_t *ids, *map;
+    int32_t *ids, *map, *at;
     CK(cudaMalloc(&w, hw.size()));
     CK(cudaMemcpy(w, hw.data(), hw.size(), cudaMemcpyHostToDevice));
     CK(cudaMalloc(&map, hmap.size() * 4));
     CK(cudaMemcpy(map, hmap.data(), hmap.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMalloc(&at, place.size() * 4));
+    CK(cudaMemcpy(at, place.data(), place.size() * 4, cudaMemcpyHostToDevice));
     CK(cudaMalloc(&copy, draft_proxy_bytes(ROWS, K)));
     CK(cudaMalloc(&scratch, draft_proxy_scratch_bytes(ROWS)));
     CK(cudaMemset(scratch, 0, draft_proxy_scratch_bytes(ROWS)));
@@ -169,7 +179,7 @@ int run(const Case& c) {
     CK(cudaMalloc(&logits, (size_t) HEAD * 4));
     CK(cudaMalloc(&prob, 8));
     CK(cudaMalloc(&ids, 8));
-    const DraftRows rows{type, K, ROWS, w, map, c.by_id};
+    const DraftRows rows{type, K, ROWS, w, map, c.head == Head::Rows ? nullptr : at};
     draft_proxy_pack(rows, copy, st);
     const auto exact = [&] {
         if (type == GgmlType::BF16) bf16_gemv_fp32_mmvf_multi(dx, (const uint16_t*) w, logits, K, HEAD, 1, st);
@@ -177,7 +187,7 @@ int run(const Case& c) {
     };
     std::normal_distribution<float> nd(0.0f, 1.0f);
     std::vector<float> x(K), wr(K), hl(HEAD);
-    const auto row_of = [&](int r) { return hw.data() + (size_t) (c.by_id ? hmap[r] : r) * rb; };
+    const auto row_of = [&](int r) { return hw.data() + (size_t) place[r] * rb; };
     // the other rows' logits spread with std ~2 (as the draft head's do): the activations' noise against a row's norm
     dequant(type, row_of(0), wr.data());
     double n0 = 0;
@@ -211,14 +221,14 @@ int run(const Case& c) {
         int32_t want = -1;
         double z = 0;
         for (int i = 0; i < ROWS; ++i) {
-            const float l = hl[c.by_id ? hmap[i] : i];
+            const float l = hl[place[i]];
             if (l > t1) {
                 t2 = t1;
                 t1 = l;
                 want = hmap[i];
             } else if (l > t2) t2 = l;
         }
-        for (int i = 0; i < ROWS; ++i) z += std::exp((double) hl[c.by_id ? hmap[i] : i] - t1);
+        for (int i = 0; i < ROWS; ++i) z += std::exp((double) hl[place[i]] - t1);
         const double p = 1.0 / z;
         // a clear lead (3 logits, beyond the copy's error) must give the exact pick; within it the copy may pick a
         // near-tie (counted)
@@ -234,7 +244,7 @@ int run(const Case& c) {
     }
     std::printf("draft_proxy %s: %s (%d rows of %d%s; 40 vectors; the probability within %.2e of the exact one; %d "
                 "near-ties picked otherwise)\n",
-                c.name, bad ? "FAIL" : "ok", ROWS, K, c.by_id ? " by id" : "", pmax, close);
+                c.name, bad ? "FAIL" : "ok", ROWS, K, kHeadNames[(int) c.head], pmax, close);
     // ---- timing: the copy's top-1 against the head's product alone (the last vector's activations)
     const auto timed = [&](const auto& launch) {
         constexpr int kIters = 200;
@@ -256,7 +266,8 @@ int run(const Case& c) {
     const float exact_us = timed(exact);
     std::printf("  timing: copy %.1f us, the product over %d rows %.1f us, %.1fx\n", copy_us, HEAD, exact_us,
                 exact_us / copy_us);
-    for (void* q : {w, copy, scratch, xq, (void*) dx, (void*) logits, (void*) prob, (void*) ids, (void*) map})
+    for (void* q :
+         {w, copy, scratch, xq, (void*) dx, (void*) logits, (void*) prob, (void*) ids, (void*) map, (void*) at})
         cudaFree(q);
     cudaStreamDestroy(st);
     return bad ? 1 : 0;
@@ -270,13 +281,14 @@ int main(int argc, char** argv) {
         return 2;
     }
     constexpr int kQ6 = GgmlType::Q6_K, kQ8 = GgmlType::Q8_0, kQ4 = GgmlType::Q4_0, kBf = GgmlType::BF16;
+    constexpr Head kRows = Head::Rows, kWhole = Head::Whole, kPart = Head::Part;
     const Case cases[] = {
-        {kQ6, "Q6_K", 40525, 2560, false}, {kQ8, "Q8_0", 40525, 2560, false},  {kQ6, "Q6_K", 49184, 2560, false},
-        {kQ8, "Q8_0", 49184, 2560, false}, {kQ6, "Q6_K", 106299, 2560, false}, {kQ8, "Q8_0", 106299, 2560, false},
-        {kQ6, "Q6_K", 40525, 2048, false}, {kQ8, "Q8_0", 98330, 2048, true},   {kQ6, "Q6_K", 98330, 5120, true},
-        {kQ8, "Q8_0", 98330, 5120, true},  {kBf, "BF16", 120832, 3072, false}, {kQ8, "Q8_0", 40525, 3072, true},
-        {kBf, "BF16", 40525, 2560, true},  {kQ4, "Q4_0", 262144, 1024, false}, {kQ8, "Q8_0", 262144, 1024, false},
-        {kQ4, "Q4_0", 40525, 2560, true},
+        {kQ6, "Q6_K", 40525, 2560, kRows},  {kQ8, "Q8_0", 40525, 2560, kRows},  {kQ6, "Q6_K", 49184, 2560, kRows},
+        {kQ8, "Q8_0", 49184, 2560, kRows},  {kQ6, "Q6_K", 106299, 2560, kRows}, {kQ8, "Q8_0", 106299, 2560, kRows},
+        {kQ6, "Q6_K", 40525, 2048, kRows},  {kQ8, "Q8_0", 98330, 2048, kWhole}, {kQ6, "Q6_K", 98330, 5120, kWhole},
+        {kQ8, "Q8_0", 98330, 5120, kWhole}, {kBf, "BF16", 120832, 3072, kRows}, {kQ8, "Q8_0", 40525, 3072, kWhole},
+        {kBf, "BF16", 40525, 2560, kWhole}, {kQ4, "Q4_0", 262144, 1024, kRows}, {kQ8, "Q8_0", 262144, 1024, kRows},
+        {kQ4, "Q4_0", 40525, 2560, kWhole}, {kQ6, "Q6_K", 40525, 2560, kPart},  {kQ8, "Q8_0", 40525, 2560, kPart},
     };
     int bad = 0;
     for (const Case& c : cases) bad += run(c);

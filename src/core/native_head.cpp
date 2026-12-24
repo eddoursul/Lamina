@@ -7,9 +7,11 @@
 #include "lamina/platform/slice_read.hpp"
 
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <climits>
 #include <cstdio>
 #include <exception>
+#include <iterator>
 #include <utility>
 
 namespace lamina::core {
@@ -58,14 +60,27 @@ std::string NativeHead::problem(const lamina::GgufModel& model, int64_t n_in) {
     return {};
 }
 
-bool NativeHead::keep_rows(int64_t rows, std::string& err) {
-    if (!loaded() || rows <= 0 || rows >= n_out_) {
+bool NativeHead::keep_rows(int64_t rows, const std::vector<int32_t>& more, std::string& err) {
+    std::vector<int32_t> past;
+    std::copy_if(more.begin(), more.end(), std::back_inserter(past), [&](int32_t id) { return id >= rows; });
+    std::sort(past.begin(), past.end());
+    past.erase(std::unique(past.begin(), past.end()), past.end());
+    if (!loaded() || rows <= 0 || rows >= n_out_ || (!past.empty() && past.back() >= n_out_)) {
         err = "native head: keep_rows out of range";
         return false;
     }
-    const uint64_t bytes = (uint64_t) rows * row_bytes();
-    DeviceBuffer w;
-    const cudaError_t e = w.alloc(bytes) ? cudaMemcpy(w, weights_, bytes, cudaMemcpyDeviceToDevice) : w.refusal();
+    const uint64_t first = (uint64_t) rows * row_bytes_, bytes = first + past.size() * row_bytes_;
+    const size_t ids_bytes = past.size() * sizeof(int32_t);
+    DeviceBuffer w, ids;
+    cudaError_t e = w.alloc(bytes) ? cudaMemcpy(w, weights_, first, cudaMemcpyDeviceToDevice) : w.refusal();
+    if (e == cudaSuccess && !past.empty()) {
+        e = ids.alloc(ids_bytes) ? cudaMemcpy(ids, past.data(), ids_bytes, cudaMemcpyHostToDevice) : ids.refusal();
+        if (e == cudaSuccess) {
+            lamina::kernels::gather_rows(weights_.as<uint8_t>(), (int64_t) row_bytes_, ids.as<int32_t>(),
+                                         (int64_t) past.size(), w.as<uint8_t>() + first, nullptr);
+            e = cudaDeviceSynchronize();
+        }
+    }
     if (e != cudaSuccess) {
         (void) cudaGetLastError();
         err = "native head: keep_rows: " + std::string(cudaGetErrorString(e));
@@ -74,7 +89,14 @@ bool NativeHead::keep_rows(int64_t rows, std::string& err) {
     weights_ = std::move(w);
     bytes_ = bytes;
     n_out_ = (int) rows;
+    past_ = std::move(past);
     return true;
+}
+
+int64_t NativeHead::place(int32_t id) const {
+    if (id < n_out_) return id < 0 ? -1 : id;
+    const auto at = std::lower_bound(past_.begin(), past_.end(), id);
+    return at != past_.end() && *at == id ? n_out_ + (at - past_.begin()) : -1;
 }
 
 bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err) {
@@ -108,6 +130,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             return false;
         weights_ = std::move(weights);
         bytes_ = bytes;
+        row_bytes_ = (size_t) (bytes / (uint64_t) n_out);
         n_out_ = (int) n_out;
         type_ = (int) tensor->type;
         return true;

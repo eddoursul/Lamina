@@ -1026,7 +1026,8 @@ int FlashEngine::make_host() {
         std::fprintf(stderr, "lamina: native head, type %d, %llu bytes\n", native_head.type(),
                      (unsigned long long) native_head.weight_bytes());
         // the head's last rows on the second GPU (split_head.hpp): each GPU streams its part after the last layer.
-        // The drafter gathers its draft head's rows first; without one it needs the whole head here.  The share,
+        // The drafter's tokens keep their rows here; one that drafts over the whole vocabulary needs the whole head
+        // here.  The share,
         // where the command line gives none: by the cards' memory bandwidth, as each reads its rows once a window -
         // 0.45 measured with an RTX 5070 Ti (896 GB/s) beside an RTX 3090 (936), tier / (main + tier) scaled from
         // there (a tier of a third of the main GPU's bandwidth ~0.23)
@@ -1051,16 +1052,19 @@ int FlashEngine::make_host() {
             auto sh = std::make_unique<lamina::core::SplitHead>();
             std::string e2;
             const bool ok =
-                rv.dflash.empty() && (rv.mtp.empty() || mtp.bind_head(&native_head, e2)) &&
-                (rv.mtp.empty() || mtp.has_draft_head()) &&
+                rv.dflash.empty() && (rv.mtp.empty() || !mtp.draft_vocab().empty()) &&
                 sh->init(rv.second_gpu, native_head, rv.main_gpu, g.n_embd, n_vocab, split, o.max_window(), e2) &&
-                native_head.keep_rows(split, e2);
+                native_head.keep_rows(split, mtp.draft_vocab(), e2);
             if (ok) {
                 std::fprintf(stderr,
                              "lamina: the head's rows %lld-%lld on the second GPU (%.0f MiB), the "
                              "first %lld here\n",
                              (long long) split, (long long) n_vocab, (double) sh->bytes() / kMiB, (long long) split);
                 split_head = std::move(sh);
+                if (!rv.mtp.empty() && !mtp.bind_head(&native_head, err)) {   // before the cache takes what is left
+                    std::fprintf(stderr, "lamina: %s\n", err.c_str());
+                    return 1;
+                }
             } else {
                 std::fprintf(stderr, "lamina: the head stays on the main GPU: %s\n",
                              !e2.empty()          ? e2.c_str()

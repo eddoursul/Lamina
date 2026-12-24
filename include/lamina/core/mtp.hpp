@@ -161,11 +161,12 @@ public:
     /// final residuals and `tokens` as a round reads them, and no draft (the prompt's own tokens come next)
     bool catch_up(const int32_t* tokens, int64_t p, int T, std::string& err) override;
 
-    /// The draft head's rows gathered from the main head now (before the main GPU keeps only part of it); `bind`
-    /// then takes them as they are.  All of it or nothing: a call that fails keeps no part (the split head's setup
-    /// goes on without it, and `bind` calls it again).
+    /// The tokens the drafts pick among, whose rows of the main head must stay on this GPU (NativeHead::keep_rows);
+    /// empty: the whole vocabulary
+    const std::vector<int32_t>& draft_vocab() const { return dvocab_ids_; }
+    /// The draft head over the rows `head` holds, made now (so that what is sized next leaves it its room); `bind`
+    /// makes one that is not there yet.  All of it or nothing.
     bool bind_head(const NativeHead* head, std::string& err);
-    bool has_draft_head() const { return dhead_ != nullptr; }
 
     /// Every round's, catch-up's and chain step's graph, captured now, not at their first use
     /// (Verifier::capture_all).
@@ -218,7 +219,7 @@ private:
     /// threads at once: upload_filled's), false with why where it cannot
     bool put_experts(uint64_t n_expert, const std::function<bool(size_t, uint8_t*, std::string&)>& fill,
                      std::string& err);
-    /// bind_head's work: the draft vocabulary's rows of the head, and their 2-bit copy where the head takes one;
+    /// bind_head's work: the draft vocabulary's 2-bit copy, or its rows gathered where there is none;
     /// `drop_draft_head` frees whatever of them is there
     bool make_draft_head(const NativeHead* head, std::string& err);
     void drop_draft_head();
@@ -284,11 +285,12 @@ private:
     } io_;
     // the draft head: the main head's rows for a token subset (the file's draft_vocab), or the whole head
     std::vector<int32_t> dvocab_ids_;   ///< the subset as the file holds it, read at load
-    DeviceBuffer dhead_;                // bytes
-    DeviceBuffer dvocab_;               // int32_t
-    int64_t n_dvocab_ = 0;
-    DraftHead copy_;       ///< the draft head's 2-bit copy; off: the exact head over every row
-    int64_t window_ = 0;   // attention over the last window_ cells (0 = every cell)
+    DeviceBuffer dvocab_;               // int32_t: the same on the device
+    DeviceBuffer dplace_;               // int32_t: their rows' places in the main head, where those are not the ids
+    int64_t n_dvocab_ = 0;              // 0: not bound, or no subset
+    DraftHead copy_;                    ///< the subset's 2-bit copy over the main head's rows
+    DeviceBuffer dhead_;                // without it: the subset's rows gathered, for the exact product
+    int64_t window_ = 0;                // attention over the last window_ cells (0 = every cell)
     int64_t prompt_len_ = 0;
     int64_t first_cell() const;   ///< the prompt's first cell the request's window reaches (with a margin), or 0
     float* probs_ = nullptr;

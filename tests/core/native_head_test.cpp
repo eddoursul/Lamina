@@ -1,8 +1,8 @@
 // tests/core/native_head_test.cpp - NativeHead (native_head.hpp) over a synthetic Flash-Next GGUF: output.weight's
-// blocks on the device as the file holds them, its rows and their bytes; keep_rows keeping the first rows' bytes and
-// refusing a count it cannot keep; a second load, a head of another shape, a width not of whole 256-value rows, a
-// file cut short and a head of no rows refused, by load() and by problem() (lamina check's).  A GPU, well under a
-// second; no device: skipped (77).
+// blocks on the device as the file holds them, its rows and their bytes; keep_rows keeping the first rows' bytes,
+// the named rows past them behind (place() finds both) and refusing a count or a row it cannot keep; a second load, a
+// head of another shape, a width not of whole 256-value rows, a file cut short and a head of no rows refused, by load()
+// and by problem() (lamina check's).  A GPU, well under a second; no device: skipped (77).
 #include "gguf_fixture.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
@@ -74,13 +74,20 @@ int main() {
         err.clear();
         check(!h.load({path.string()}, (int64_t) n_in, kVocab, err) && !err.empty(), "a second load: " + err);
         err.clear();
-        check(!h.keep_rows((int64_t) kVocab, err) && !h.keep_rows(0, err), "keep_rows of every row, or none: refused");
+        check(!h.keep_rows((int64_t) kVocab, {}, err) && !h.keep_rows(0, {}, err) &&
+                  !h.keep_rows((int64_t) kKept, {(int32_t) kVocab}, err) && h.rows() == (int64_t) kVocab,
+              "keep_rows of every row, none, or a token past the vocabulary: refused");
         err.clear();
-        const bool kept = h.keep_rows((int64_t) kKept, err);
-        const std::vector<uint8_t> first(file.begin(), file.begin() + (long) (row * kKept));
-        check(kept && h.rows() == (int64_t) kKept && h.weight_bytes() == row * kKept &&
-                  device_bytes(h.weights(), row * kKept) == first,
-              "keep_rows: the first rows' bytes" + (err.empty() ? "" : " (" + err + ")"));
+        const bool kept = h.keep_rows((int64_t) kKept, {14, 2, 11, 14}, err);   // (2 is among the first)
+        std::vector<uint8_t> want(file.begin(), file.begin() + (long) (row * kKept));
+        for (const long id : {11, 14})
+            want.insert(want.end(), file.begin() + id * (long) row, file.begin() + (id + 1) * (long) row);
+        check(kept && h.rows() == (int64_t) kKept && h.row_bytes() == row && h.weight_bytes() == want.size() &&
+                  device_bytes(h.weights(), want.size()) == want,
+              "keep_rows: the first rows' bytes, then two tokens' past them" + (err.empty() ? "" : " (" + err + ")"));
+        check(h.place(0) == 0 && h.place(9) == 9 && h.place(11) == 10 && h.place(14) == 11 && h.place(12) == -1 &&
+                  h.place(15) == -1 && h.place(-1) == -1,
+              "place: a token's row where it is held, -1 where it is not");
     }
     struct Refusal {
         const char* name;

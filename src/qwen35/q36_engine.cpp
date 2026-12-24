@@ -350,7 +350,7 @@ bool Engine::draft_copy() {
     if (fr < lamina::core::DraftHead::need(n, m->head.n_in) + least_reserve(dev) + loan_keep(dev)) return false;
     draft_ids = lamina::core::dalloc<int32_t>(toks.size());
     CK(cudaMemcpy(draft_ids, toks.data(), toks.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
-    if (draft_head.make({m->head.type, m->head.n_in, n, m->head.d, draft_ids, true}, st) ==
+    if (draft_head.make({m->head.type, m->head.n_in, n, m->head.d, draft_ids, draft_ids}, st) ==
         lamina::core::DraftHead::Made::yes)
         return true;
     CK(lamina::core::dfree(draft_ids));

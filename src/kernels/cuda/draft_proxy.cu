@@ -69,7 +69,7 @@ constexpr size_t kRowBytes = TYPE == GgmlType::Q6_K   ? K / 256 * sizeof(block_q
                              : TYPE == GgmlType::Q4_0 ? K / 32 * sizeof(block_q4_0)
                                                       : K * sizeof(uint16_t);
 
-/// Where the copy's row r lies among the head's: `from` its ids, or null
+/// Where the copy's row r lies among the head's (`from`: DraftRows::at)
 __device__ __forceinline__ size_t head_row(const int32_t* from, int64_t r) {
     return (size_t) (from != nullptr ? from[r] : r);
 }
@@ -475,7 +475,7 @@ Copy copy_at(void* proxy, int64_t n_rows, int n_in) {
 void check_rows(const char* what, const DraftRows& r) {
     if (!draft_proxy_supported(r.type, r.n_in) || r.n <= 0 || r.n > INT32_MAX)   // the kernels' row ids are ints
         refuse("%s: %lld rows of %d values of type %d", what, (long long) r.n, r.n_in, r.type);
-    if (r.data == nullptr || (r.by_id && r.ids == nullptr)) refuse("%s: no rows, or no ids to find them by", what);
+    if (r.data == nullptr) refuse("%s: no rows", what);
 }
 
 }   // namespace
@@ -502,7 +502,7 @@ void draft_proxy_pack(const DraftRows& rows, void* proxy, void* stream) {
         with_type(rows.type, [&](auto type) {
             constexpr int K = decltype(width)::value, TYPE = decltype(type)::value;
             pack_kernel<K, TYPE><<<(unsigned) ((rows.n * Row<K>::G + 127) / 128), 128, 0, s>>>(
-                (const uint8_t*) rows.data, rows.by_id ? rows.ids : nullptr, rows.n, c.codes, (uint16_t*) c.scales);
+                (const uint8_t*) rows.data, rows.at, rows.n, c.codes, (uint16_t*) c.scales);
         });
     });
     check("draft_proxy_pack");
@@ -518,8 +518,7 @@ void draft_proxy_top1(const DraftRows& rows, const void* proxy, const float* x, 
     float2* part = cand + (size_t) tiles * PER;
     float4* blk = (float4*) ((char*) scratch + ((size_t) tiles * (PER + 1) * sizeof(float2) + 15) / 16 * 16);
     unsigned* gmax = (unsigned*) (blk + RS_BLOCKS);
-    const Rescore a{(int) tiles, rows.ids, rows.by_id ? rows.ids : nullptr, cand, part, blk, gmax, gmax + 1,
-                    out_id,      out_prob};
+    const Rescore a{(int) tiles, rows.ids, rows.at, cand, part, blk, gmax, gmax + 1, out_id, out_prob};
     const auto s = (cudaStream_t) stream;
     const auto* xb = (const BlockQ8_1*) x_q8_1;
     with_width(rows.n_in, [&](auto width) {

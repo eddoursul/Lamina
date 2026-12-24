@@ -18,7 +18,8 @@ struct DraftRows {
     int64_t n = 0;   ///< the rows, up to INT32_MAX
     const void* data = nullptr;
     const int32_t* ids = nullptr;   ///< row r's token (on the device); null: r
-    bool by_id = false;             ///< `data` is the whole head, row r its row ids[r]; else its row r
+    /// Row r's place among `data`'s rows (on the device; `ids` where `data` is the whole head); null: r
+    const int32_t* at = nullptr;
 };
 
 /// Whether the copy has kernels for rows of `n_in` values of `ggml_type`

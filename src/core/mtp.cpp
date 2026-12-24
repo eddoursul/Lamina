@@ -832,8 +832,8 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeEmbed& embed, const Nat
         err = "mtp: the draft layer needs the native head (--native)";
         return false;
     }
-    if (dhead_ == nullptr && !bind_head(head, err)) return false;
-    if (dhead_ == nullptr && head->rows() != n_vocab_) {
+    if (!bind_head(head, err)) return false;
+    if (n_dvocab_ == 0 && head->rows() != n_vocab_) {
         err = "mtp: the main head holds part of the vocabulary and the draft layer has no draft head of its own";
         return false;
     }
@@ -852,13 +852,7 @@ bool MtpDrafter::bind_head(const NativeHead* head, std::string& err) {
         return false;
     }
     // the draft head's token subset, when the layer's file holds one (tools/draft_vocab.py, tools/mtp_rt.py)
-    if (dhead_ != nullptr || dvocab_ids_.empty()) return true;
-    for (const int32_t id : dvocab_ids_)   // the head's rows they are gathered from
-        if (id < 0 || id >= head->rows()) {
-            err = "mtp: the draft vocabulary holds the token " + std::to_string(id) + ", outside the head's " +
-                  std::to_string(head->rows()) + " rows";
-            return false;
-        }
+    if (n_dvocab_ > 0 || dvocab_ids_.empty()) return true;
     if (make_draft_head(head, err)) return true;
     // nothing of it kept: a later call starts again (a draft head without its 2-bit copy's scratch faulted)
     drop_draft_head();
@@ -866,38 +860,56 @@ bool MtpDrafter::bind_head(const NativeHead* head, std::string& err) {
 }
 
 bool MtpDrafter::make_draft_head(const NativeHead* head, std::string& err) {
+    std::vector<int32_t> place;
+    for (const int32_t id : dvocab_ids_) {
+        const int64_t at = head->place(id);
+        if (at < 0) {
+            err = "mtp: the draft vocabulary holds the token " + std::to_string(id) + ", whose row the head lacks";
+            return false;
+        }
+        place.push_back((int32_t) at);
+    }
     n_dvocab_ = (int64_t) dvocab_ids_.size();
     const size_t ids_bytes = dvocab_ids_.size() * sizeof(int32_t);
-    const int64_t row_bytes = (int64_t) head->row_bytes();   // a vocabulary row of the native head
-    if (!dvocab_.alloc(ids_bytes) || !dhead_.alloc((size_t) (n_dvocab_ * row_bytes))) {
-        err = "mtp: the draft head does not fit";
+    const bool moved = place != dvocab_ids_;
+    if (!dvocab_.alloc(ids_bytes) || (moved && !dplace_.alloc(ids_bytes))) {
+        err = "mtp: the draft vocabulary does not fit";
         return false;
     }
     cudaMemcpy(dvocab_, dvocab_ids_.data(), ids_bytes, cudaMemcpyHostToDevice);
-    lamina::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dvocab_.as<int32_t>(), n_dvocab_,
-                                 dhead_.as<uint8_t>(), nullptr);
-    cudaDeviceSynchronize();
-    uint64_t bytes = (uint64_t) (n_dvocab_ * row_bytes) + ids_bytes;
-    // its 2-bit copy finds each draft's row
+    if (moved) cudaMemcpy(dplace_, place.data(), ids_bytes, cudaMemcpyHostToDevice);
+    const int32_t* at = (moved ? dplace_ : dvocab_).as<int32_t>();
     const DraftHead::Made made =
-        copy_.make({head->type(), (int) g_->n_embd, n_dvocab_, dhead_, dvocab_.as<int32_t>()}, nullptr);
+        copy_.make({head->type(), (int) g_->n_embd, n_dvocab_, head->weights(), dvocab_.as<int32_t>(), at}, nullptr);
     if (made == DraftHead::Made::no_room) {
         err = "mtp: the draft head's 2-bit copy does not fit";
         return false;
     }
-    bytes += copy_.bytes();
-    vram_ += bytes;
-    std::fprintf(stderr, "lamina mtp: draft head over %lld tokens (%.1f MiB)\n", (long long) n_dvocab_,
-                 (double) (n_dvocab_ * row_bytes) / kMiB);
-    if (made == DraftHead::Made::no_kernels)
-        std::fprintf(stderr, "lamina mtp: draft head over %lld tokens: the exact head (no 2-bit copy for it)\n",
-                     (long long) n_dvocab_);
+    uint64_t bytes = copy_.bytes();
+    if (!copy_.on()) {
+        const int64_t row_bytes = (int64_t) head->row_bytes();
+        bytes = (uint64_t) (n_dvocab_ * row_bytes);
+        if (!dhead_.alloc((size_t) bytes)) {
+            err = "mtp: the draft head does not fit";
+            return false;
+        }
+        lamina::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, at, n_dvocab_, dhead_.as<uint8_t>(),
+                                     nullptr);
+        cudaDeviceSynchronize();
+    }
+    vram_ += bytes + (moved ? 2 : 1) * ids_bytes;
+    std::fprintf(stderr, "lamina mtp: draft head over %lld tokens (%.1f MiB, %s)\n", (long long) n_dvocab_,
+                 (double) bytes / kMiB,
+                 copy_.on()                            ? "a 2-bit copy"
+                 : made == DraftHead::Made::no_kernels ? "its exact rows: no 2-bit copy for the head's type"
+                                                       : "its exact rows");
     return true;
 }
 
 void MtpDrafter::drop_draft_head() {
     dhead_.reset();
     dvocab_.reset();
+    dplace_.reset();
     copy_.reset();
     n_dvocab_ = 0;
 }
@@ -1041,11 +1053,11 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         fused_gr_read_tokens(a, T, grs_, cs, compiled_shape(g));
     }
     native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
-    const bool sub = dhead_ != nullptr;
-    const int64_t nv = sub ? n_dvocab_ : n_vocab_;
     if (copy_.on()) {   // the draft head's copy finds the row, the rows near it rescored exactly
         copy_.pick(sample_, xq_, out_ids_, probs_, cs);
     } else {
+        const bool sub = dhead_ != nullptr;
+        const int64_t nv = sub ? n_dvocab_ : n_vocab_;
         float* logits = head_logits_.as<float>();
         native_mmvq(head_->type(), sub ? dhead_.get() : head_->weights(), xq_, logits, (int) N, (int) nv, T, cs);
         argmax_rows(logits, T, (int) nv, arg_scratch_, out_ids_, cs);
