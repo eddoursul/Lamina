@@ -1065,19 +1065,24 @@ bool Engine::kv_copy(int64_t cells, int64_t held, uint8_t* host, bool to_host) {
     return kv_range(0, cells, held, host, to_host);
 }
 
-bool Engine::kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host) {
+std::vector<lamina::core::KvSpan> Engine::kv_spans(int64_t lo, int64_t hi, int64_t held, uint8_t* host) {
     const size_t H = (size_t) m->g.n_head_kv, kr = m->kv_row();
-    bool ok = true;
+    std::vector<lamina::core::KvSpan> spans;
     for (Engine* e = this; e != nullptr; e = e->nxt) {
         e->on();
         for (size_t l = 0; l < e->kc.size(); ++l) {
             if (!e->kc[l]) continue;
             for (__half* d : {e->kc[l], e->vc[l]})
-                ok = ok && lamina::core::kv_rows_copy(d, H, (size_t) e->ctx, kr, lo, hi, held, host, to_host, e->st);
+                spans.push_back(lamina::core::kv_rows_span(d, H, (size_t) e->ctx, kr, lo, hi, held, host, e->st));
         }
-        ok = soft(cudaStreamSynchronize(e->st)) && ok;
     }
     on();
+    return spans;
+}
+
+bool Engine::kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host) {
+    bool ok = lamina::core::kv_spans_queue(kv_spans(lo, hi, held, host), to_host);
+    for_each([&](Engine& e) { ok = soft(cudaStreamSynchronize(e.st)) && ok; });
     return ok;
 }
 

@@ -328,7 +328,7 @@ if(LAMINA_ENABLE_CUDA)
                profile_file "Embedding the expert profiles")
   add_library(lamina_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash.cpp
-    src/core/ram_experts.cpp src/core/expert_places.cpp src/core/expert_exchange.cpp src/core/stage_hand.cpp src/core/prompt_cache.cpp src/core/adaptive_tier.cpp src/core/tier_gpu.cpp src/core/arena_place.cpp
+    src/core/ram_experts.cpp src/core/expert_places.cpp src/core/expert_exchange.cpp src/core/stage_hand.cpp src/core/kv_spans.cpp src/core/prompt_cache.cpp src/core/adaptive_tier.cpp src/core/tier_gpu.cpp src/core/arena_place.cpp
     src/core/split_head.cpp src/core/gpu_select.cpp src/core/peer_link.cpp src/core/poll_wait.cpp src/core/boot_cache.cpp
     src/core/peer_rules.cpp src/core/gpu_usable.cu src/core/warm_up.cu src/core/pack_image.cpp
     src/core/control_vector.cpp src/core/model_check.cpp src/core/ggml_floats.cpp
@@ -415,6 +415,9 @@ if(LAMINA_ENABLE_CUDA)
   # the prompt cache's pinned buffers for a run's checkpoints inside it, where the chains hold them all (a CUDA device)
   add_executable(prompt_cache_pinned_test tests/core/prompt_cache_pinned_test.cpp)
   target_link_libraries(prompt_cache_pinned_test PRIVATE lamina_engine)
+  # a conversation switch that copies both ways at once, and one after the other (a CUDA device)
+  add_executable(prompt_cache_swap_test tests/core/prompt_cache_swap_test.cpp)
+  target_link_libraries(prompt_cache_swap_test PRIVATE lamina_engine)
   # the prompt cache after non-finite logits: what it forgets, the sessions that decode then (CPU only)
   add_executable(prompt_cache_poison_test tests/core/prompt_cache_poison_test.cpp)
   target_link_libraries(prompt_cache_poison_test PRIVATE lamina_engine)
@@ -513,6 +516,8 @@ if(LAMINA_ENABLE_CUDA)
     add_test(NAME conversation_cache_test COMMAND conversation_cache_test)
     add_test(NAME prompt_cache_pinned_test COMMAND prompt_cache_pinned_test)
     set_tests_properties(prompt_cache_pinned_test PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME prompt_cache_swap_test COMMAND prompt_cache_swap_test)
+    set_tests_properties(prompt_cache_swap_test PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME prompt_cache_poison_test COMMAND prompt_cache_poison_test)
     add_test(NAME prompt_cache_ahead_test COMMAND prompt_cache_ahead_test)
     add_test(NAME disk_tier_test COMMAND disk_tier_test)

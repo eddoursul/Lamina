@@ -41,6 +41,9 @@ protected:
     bool kv_copy(int64_t cells, int64_t held, uint8_t* host, bool to_host) override {
         return E.cells_range(0, cells, held, host, to_host);
     }
+    std::vector<lamina::core::KvSpan> kv_spans(int64_t cells, int64_t held, uint8_t* host, bool) override {
+        return E.cells_spans(0, cells, held, host);
+    }
     bool disk_ready() const override { return true; }
     bool kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host) override {
         return E.cells_range(lo, hi, held, host, to_host);

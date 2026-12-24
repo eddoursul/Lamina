@@ -27,6 +27,7 @@
 #include "lamina/artifact/model_family.hpp"
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/draft_head.hpp"
+#include "lamina/core/kv_spans.hpp"
 #include "lamina/core/ram_experts.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/split_cards.hpp"
@@ -318,6 +319,8 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     /// Cells [lo, hi) between the cards and `host` (or another card's memory) in a parked copy's layout of `held`
     /// cells, card `card`'s layers alone where given (the cards' shares one after another: the whole copy's layout)
     bool kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host, int card = -1);
+    /// The regions kv_range copies, in its layout's order
+    std::vector<lamina::core::KvSpan> kv_spans(int64_t lo, int64_t hi, int64_t held, uint8_t* host, int card = -1);
     void kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, uint8_t* out) const;
     const std::vector<float>* end_logits = nullptr;   // a prompt's end's logits, which its checkpoint keeps
     bool logits_held = false;                         // the state brought back held them ...

@@ -14,18 +14,6 @@
 
 namespace lamina::core {
 
-/// Cells [lo, hi) of each of `heads` rows of `cap` cells of `cell` bytes at `dev` (a layer's K or V), to or from
-/// `host` in rows of held - lo cells, queued on `st`; `host` moves past them.  false where the copy failed.
-inline bool kv_rows_copy(void* dev, size_t heads, size_t cap, size_t cell, int64_t lo, int64_t hi, int64_t held,
-                         uint8_t*& host, bool to_host, cudaStream_t st) {
-    const size_t w = (size_t) (hi - lo) * cell, mine = (size_t) (held - lo) * cell, row = cap * cell;
-    uint8_t* const at = static_cast<uint8_t*>(dev) + (size_t) lo * cell;
-    const bool ok = w == 0 || soft(to_host ? cudaMemcpy2DAsync(host, mine, at, row, w, heads, cudaMemcpyDefault, st)
-                                           : cudaMemcpy2DAsync(at, row, host, mine, w, heads, cudaMemcpyDefault, st));
-    host += heads * mine;
-    return ok;
-}
-
 /// Cells [lo, hi) of each of `rows` rows of `held` cells of `cell` bytes at `copy` (a parked copy in kv_range's layout)
 /// into `out`; both move past the rows
 inline void kv_rows_pack(const uint8_t*& copy, size_t rows, size_t cell, int64_t lo, int64_t hi, int64_t held,

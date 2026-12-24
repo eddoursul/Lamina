@@ -60,6 +60,10 @@ protected:
         E.sync_all();
         return E.kv_copy(cells, held, host, to_host);
     }
+    std::vector<lamina::core::KvSpan> kv_spans(int64_t cells, int64_t held, uint8_t* host, bool) override {
+        E.sync_all();
+        return E.kv_spans(0, cells, held, host);
+    }
     void session_select(int s) override {
         E.sync_all();
         E.select(s);

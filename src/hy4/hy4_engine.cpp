@@ -658,22 +658,20 @@ void Engine::cut(int64_t keep) {
     sfx_ok = std::min(sfx_ok, seq.size());
 }
 
-bool Engine::cells_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host) {
-    const int64_t per = m->g.idx_pool, g0 = lo / per, gn = hi / per - g0, gheld = held / per - g0;
+std::vector<lamina::core::KvSpan> Engine::cells_spans(int64_t lo, int64_t hi, int64_t held, uint8_t* host) {
+    const int64_t per = m->g.idx_pool;
     const size_t pk = (size_t) m->g.idx_dim * 4;
-    const cudaMemcpyKind kind = to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice;
-    bool ok = true;
+    std::vector<lamina::core::KvSpan> spans;
     for (const Layer& l : cl) {
         if (l.swa) continue;
-        const size_t kr = l.kv_row(), kb = (size_t) (hi - lo) * kr;
-        uint8_t* const dk = l.kv + (size_t) lo * kr;
-        uint8_t* const dp = reinterpret_cast<uint8_t*>(l.pooled) + (size_t) g0 * pk;
-        if (kb > 0) ok = ok && soft(cudaMemcpyAsync(to_host ? host : dk, to_host ? dk : host, kb, kind, st));
-        host += (size_t) (held - lo) * kr;
-        if (gn > 0)
-            ok = ok && soft(cudaMemcpyAsync(to_host ? host : dp, to_host ? dp : host, (size_t) gn * pk, kind, st));
-        host += (size_t) gheld * pk;
+        spans.push_back(lamina::core::kv_rows_span(l.kv, 1, 0, l.kv_row(), lo, hi, held, host, st));
+        spans.push_back(lamina::core::kv_rows_span(l.pooled, 1, 0, pk, lo / per, hi / per, held / per, host, st));
     }
+    return spans;
+}
+
+bool Engine::cells_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host) {
+    const bool ok = lamina::core::kv_spans_queue(cells_spans(lo, hi, held, host), to_host);
     return soft(cudaStreamSynchronize(st)) && ok;
 }
 

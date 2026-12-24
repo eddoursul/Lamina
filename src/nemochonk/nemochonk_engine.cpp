@@ -699,20 +699,25 @@ uint64_t Engine::kv_bytes(int64_t n, int card) const {
     return b;
 }
 
-bool Engine::kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host, int card) {
+std::vector<lamina::core::KvSpan> Engine::kv_spans(int64_t lo, int64_t hi, int64_t held, uint8_t* host, int card) {
     const Geometry& g = m->g;
     const size_t kv = kv_row_bytes(g, m->kv_q8), ik = (size_t) g.idx_dim * sizeof(__half);
-    if (to_host) mtp_settle();
-    bool ok = true;
+    std::vector<lamina::core::KvSpan> spans;
     for (size_t li = 0; li < cells.size(); ++li) {
         const AttnCells& c = cells[li];
         if (c.k == nullptr || (card >= 0 && cells_card(li) != card)) continue;
         use_card(cells_card(li));
         const size_t cap = (size_t) ctx;
-        ok = ok && lamina::core::kv_rows_copy(c.k, 1, cap, kv, lo, hi, held, host, to_host, st) &&
-             lamina::core::kv_rows_copy(c.v, 1, cap, kv, lo, hi, held, host, to_host, st) &&
-             lamina::core::kv_rows_copy(c.ik, 1, cap, ik, lo, hi, held, host, to_host, st);
+        spans.push_back(lamina::core::kv_rows_span(c.k, 1, cap, kv, lo, hi, held, host, st));
+        spans.push_back(lamina::core::kv_rows_span(c.v, 1, cap, kv, lo, hi, held, host, st));
+        spans.push_back(lamina::core::kv_rows_span(c.ik, 1, cap, ik, lo, hi, held, host, st));
     }
+    return spans;
+}
+
+bool Engine::kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host, int card) {
+    if (to_host) mtp_settle();
+    const bool ok = lamina::core::kv_spans_queue(kv_spans(lo, hi, held, host, card), to_host);
     return sync_cards() && ok;
 }
 

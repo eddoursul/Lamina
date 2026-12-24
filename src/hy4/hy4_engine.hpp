@@ -28,6 +28,7 @@
 #include "lamina/core/draft_head.hpp"
 #include "lamina/core/gguf_loader.hpp"
 #include "lamina/core/gpu_select.hpp"
+#include "lamina/core/kv_spans.hpp"
 #include "lamina/core/model_check.hpp"
 #include "lamina/core/prompt_marks.hpp"
 #include "lamina/core/run_owned.hpp"
@@ -418,6 +419,8 @@ struct Engine {
     /// cells [lo, held) (a parked conversation's for lo 0: a layer's K/V rows, then its pooled keys); lo a whole number
     /// of pools
     bool cells_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host);
+    /// The regions cells_range copies, in that order
+    std::vector<lamina::core::KvSpan> cells_spans(int64_t lo, int64_t hi, int64_t held, uint8_t* host);
     uint64_t cells_bytes(int64_t lo, int64_t held) const;
     /// Cells [lo, hi) of a parked copy of `held` cells into `out`, laid out as cells_range lays them out
     void cells_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, uint8_t* out) const;

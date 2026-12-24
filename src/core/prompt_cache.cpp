@@ -726,16 +726,23 @@ bool PromptCache::kv_copy(int64_t cells, int64_t held, uint8_t* host, bool to_ho
     return kv_range(0, cells, held, host, to_host);
 }
 
+std::vector<KvSpan> PromptCache::range_spans(int64_t lo, int64_t hi, int64_t held, uint8_t* host) const {
+    const std::vector<Part> parts = kv_parts(lo, hi), layout = kv_parts(lo, held);
+    std::vector<KvSpan> spans;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        spans.push_back(
+            kv_rows_span(parts[i].dev, 1, 0, 1, 0, (int64_t) parts[i].bytes, (int64_t) layout[i].bytes, host, stream_));
+    }
+    return spans;
+}
+
+std::vector<KvSpan> PromptCache::kv_spans(int64_t cells, int64_t held, uint8_t* host, bool) {
+    return range_spans(0, cells, held, host);
+}
+
 bool PromptCache::kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host) {
     cudaStream_t cs = (cudaStream_t) stream_;
-    const std::vector<Part> parts = kv_parts(lo, hi), layout = kv_parts(lo, held);
-    for (size_t i = 0; i < parts.size(); ++i) {
-        const Part& p = parts[i];
-        const cudaError_t e = to_host ? cudaMemcpyAsync(host, p.dev, (size_t) p.bytes, cudaMemcpyDeviceToHost, cs)
-                                      : cudaMemcpyAsync(p.dev, host, (size_t) p.bytes, cudaMemcpyHostToDevice, cs);
-        if (e != cudaSuccess) return session_copy_failed(stream_);
-        host += layout[i].bytes;
-    }
+    if (!kv_spans_queue(range_spans(lo, hi, held, host), to_host)) return session_copy_failed(stream_);
     return cudaStreamSynchronize(cs) == cudaSuccess || session_copy_failed(stream_);
 }
 
@@ -786,9 +793,7 @@ void SequenceCache::stash_live(int64_t keep_upto) {
         if (disk) park_on_disk(keep_upto);
         return;
     }
-    if (!kv_copy(L, L, s.kv.get(), true)) return;
-    take_chain(s, keep_upto, L, has_end);
-    if (s.ckpts.empty()) return;
+    if (!take_cells(s, keep_upto, L, has_end)) return;
     if (live_.file) {   // one written ahead goes along: the cells it holds, the slots of the chain's checkpoints
         s.file = std::move(live_.file);
         s.file->retain([&](int64_t pos) { return s.find(pos) != nullptr; });
@@ -799,6 +804,29 @@ void SequenceCache::stash_live(int64_t keep_upto) {
     s.kv_cells = L;
     s.kv_bytes = bytes;
     parked_.park(std::move(s));
+}
+
+bool SequenceCache::swap_spans(int64_t L, uint8_t* host, std::vector<KvSpan>& out, std::vector<KvSpan>& in) {
+    if (incoming_.host == nullptr || (ensure_kv && !ensure_kv(incoming_.cells))) return false;
+    out = kv_spans(L, L, host, true);
+    if (!kv_spans_swap_ready(out)) return false;
+    in = kv_spans(incoming_.cells, incoming_.held, incoming_.host, false);
+    return in.size() == out.size();
+}
+
+bool SequenceCache::take_cells(Seq& s, int64_t keep_upto, int64_t L, bool has_end) {
+    std::vector<KvSpan> out, in;
+    if (!swap_spans(L, s.kv.get(), out, in)) {
+        if (!kv_copy(L, L, s.kv.get(), true)) return false;
+        take_chain(s, keep_upto, L, has_end);
+        return !s.ckpts.empty();
+    }
+    take_chain(s, keep_upto, L, has_end);   // (the state at the end while its cells are there)
+    if (s.ckpts.empty()) return false;
+    const KvSwapped done = kv_spans_swap(std::move(out), std::move(in));
+    incoming_.here = done.in;
+    if (!done.out) release(s, -1);
+    return done.out;
 }
 
 uint64_t SequenceCache::park_bytes(const Seq& c, int64_t keep_upto) const {
@@ -839,7 +867,8 @@ bool SequenceCache::restore(Seq& seq, int64_t pos, bool prefix, bool parked, boo
         const int64_t cells = prefix ? pos : seq.kv_cells;
         const bool copy = seq.kv != nullptr, file = !copy && seq.file != nullptr;
         if ((copy || file) && ensure_kv && !ensure_kv(cells)) return false;
-        if (copy && !kv_copy(cells, seq.kv_cells, seq.kv.get(), false)) return false;
+        const bool here = copy && incoming_.here && incoming_.host == seq.kv.get() && incoming_.cells == cells;
+        if (copy && !here && !kv_copy(cells, seq.kv_cells, seq.kv.get(), false)) return false;
         if (file && !disk_get_kv(*seq.file, cells)) return false;
     }
     if (ck->host != nullptr) return state_load(pos, ck->host);
@@ -865,6 +894,7 @@ int64_t SequenceCache::begin_from(const std::vector<int64_t>& ids, const std::ve
                                   uint64_t busy, int* session) {
     drop_prepared();
     trim();
+    incoming_ = {};
     // (a conversation of another tag holds another state for the same tokens: it is not continued)
     Start st;
     if (enabled()) st = choose_start(lives_, busy, parked_.entries(), ids, imgs, tag, whole_prompt, free_rewind);
@@ -898,6 +928,11 @@ void SequenceCache::vacate() {
     release(live(), 0);
     drop_file_of(live());   // (where it was not parked with it)
     live().tokens.clear();
+}
+
+void SequenceCache::vacate_for(const Seq& next, int64_t cells) {
+    if (next.kv) incoming_ = {cells, next.kv_cells, next.kv.get(), false};
+    vacate();
 }
 
 int64_t SequenceCache::started(const Seq& lender, int64_t cells, const std::vector<ImgKey>& imgs, uint64_t tag) {
@@ -956,9 +991,10 @@ int64_t SequenceCache::start_borrow_session(const Start& st, const std::vector<I
 // reorders the park, where its pin finds it again.
 int64_t SequenceCache::start_borrow_parked(const Start& st, const std::vector<ImgKey>& imgs, uint64_t tag) {
     const int64_t best = st.cells;
-    parked_.entries()[(size_t) st.from].pin = best;
+    Seq& lender = parked_.entries()[(size_t) st.from];
+    lender.pin = best;
     use(st.session);
-    vacate();
+    vacate_for(lender, best);
     auto donor =
         std::find_if(parked_.entries().begin(), parked_.entries().end(), [](const Seq& s) { return s.pin >= 0; });
     if (donor == parked_.entries().end()) return restart(tag);
@@ -983,7 +1019,7 @@ int64_t SequenceCache::start_take(const Start& st, const std::vector<ImgKey>& im
     const bool whole = best >= parked_.entries()[(size_t) st.from].ckpts.back().pos;
     Seq chosen = parked_.take((size_t) st.from);
     use(st.session);
-    vacate();
+    vacate_for(chosen, whole ? chosen.kv_cells : best);
     const bool from_ram = chosen.kv != nullptr;   // (with a file written ahead, which it keeps)
     if (from_ram) kv_take(chosen.kv.get());
     const auto t0 = Clock::now();

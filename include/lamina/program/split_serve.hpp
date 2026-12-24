@@ -15,6 +15,7 @@
 
 #include "lamina/artifact/model_family.hpp"
 #include "lamina/core/gpu_select.hpp"
+#include "lamina/core/kv_spans.hpp"
 #include "lamina/core/layer_split.hpp"
 #include "lamina/core/prompt_cache.hpp"
 #include "lamina/core/ram_experts.hpp"
@@ -375,6 +376,18 @@ protected:
         }
         return ok;
     }
+    /// None where a share of the copy stays, or lies, on its card (--park-vram)
+    std::vector<lamina::core::KvSpan> kv_spans(int64_t cells, int64_t held, uint8_t* host, bool to_host) override {
+        if (to_host) {
+            const std::vector<bool> stay = shares_that_fit(held);
+            if (std::find(stay.begin(), stay.end(), true) != stay.end()) return {};
+        } else if (on_cards.count(host) != 0) {
+            return {};
+        }
+        if constexpr (requires { e.mtp_settle(); })
+            if (to_host) e.mtp_settle();
+        return e.kv_spans(0, cells, held, host);
+    }
     void kv_drop(const uint8_t* host) override {
         const auto it = on_cards.find(host);
         if (it == on_cards.end()) return;
@@ -420,22 +433,30 @@ private:
     };
     std::map<const uint8_t*, OnCards> on_cards;   // by the copy's RAM buffer
 
+    /// The cards whose free VRAM holds their share of a copy of `held` cells (empty: parked copies in RAM alone)
+    std::vector<bool> shares_that_fit(int64_t held) {
+        if (held <= 0 || reserve.size() != (size_t) e.n_cards()) return {};
+        const lamina::core::WarmUp::Pause wp(warm);   // (free_vram waits for each card's work)
+        const std::vector<uint64_t> free = e.free_vram();
+        std::vector<bool> fit((size_t) e.n_cards(), false);
+        for (int s = 0; s < e.n_cards(); ++s) {
+            const uint64_t b = e.kv_bytes(held, s);
+            fit[(size_t) s] = b != 0 && free[(size_t) s] >= b + reserve[(size_t) s] + kParkSpare;
+        }
+        return fit;
+    }
     /// `held` cells, the live sequence's, into a parked copy whose shares stay on the cards whose VRAM holds them, the
     /// others' in `host`: false, nothing copied, where no card holds its share
     bool keep_on_cards(int64_t held, uint8_t* host) {
-        if (held <= 0 || reserve.size() != (size_t) e.n_cards()) return false;
-        std::vector<uint64_t> free;
-        {
-            const lamina::core::WarmUp::Pause wp(warm);   // (free_vram waits for each card's work)
-            free = e.free_vram();
-        }
+        const std::vector<bool> fit = shares_that_fit(held);
+        if (fit.empty()) return false;
         OnCards c;
         c.held = held;
         c.assign((size_t) e.n_cards(), nullptr);
         bool any = false;
         for (int s = 0; s < e.n_cards(); ++s) {
+            if (!fit[(size_t) s]) continue;
             const uint64_t b = e.kv_bytes(held, s);
-            if (b == 0 || free[(size_t) s] < b + reserve[(size_t) s] + kParkSpare) continue;
             e.use_card(s);
             if (cudaMalloc(&c[(size_t) s], b) != cudaSuccess) {
                 (void) cudaGetLastError();   // (a failed allocation's error, not the next call's)

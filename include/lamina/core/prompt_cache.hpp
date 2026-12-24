@@ -44,6 +44,7 @@
 #include "lamina/core/cache_options.hpp"
 #include "lamina/core/conversation_cache.hpp"
 #include "lamina/core/disk_tier.hpp"
+#include "lamina/core/kv_spans.hpp"
 #include "lamina/core/session.hpp"
 
 #include <cstddef>
@@ -227,6 +228,16 @@ protected:
     virtual uint64_t kv_bytes(int64_t cells) const = 0;
     /// The first `cells` K/V cells between the device and `host`, a parked copy of `held` >= cells cells.
     virtual bool kv_copy(int64_t cells, int64_t held, uint8_t* host, bool to_host) = 0;
+    /// The device regions kv_copy(cells, held, host, to_host) copies, in one order whatever the arguments, for a switch
+    /// that moves both conversations at once (kv_spans_swap); the engine's own rows there are complete on return. None:
+    /// the engine copies one after the other.
+    virtual std::vector<KvSpan> kv_spans(int64_t cells, int64_t held, uint8_t* host, bool to_host) {
+        (void) cells;
+        (void) held;
+        (void) host;
+        (void) to_host;
+        return {};
+    }
     /// A parked copy's buffer `host` is about to be freed: an engine whose kv_copy kept those cells elsewhere (on the
     /// device while its memory is free) forgets them.  Not at the cache's end, where the base's destructor reaches this
     /// no-op: the engine ends with its cache, and its hook (syncs, CUDA calls that throw on a failure) has no place in
@@ -353,6 +364,20 @@ private:
     int64_t restart(uint64_t tag);
     /// The session's own conversation gives way to another one: parked whole where the park takes it, then empty.
     void vacate();
+    /// The same for the first `cells` cells of `next`, parked in RAM: they may come in as the session's own leave.
+    void vacate_for(const Seq& next, int64_t cells);
+    /// The parked cells the session is being vacated for (`host` null: none); `here`: a swap has brought them in.
+    struct Incoming {
+        int64_t cells = 0, held = 0;
+        uint8_t* host = nullptr;
+        bool here = false;
+    };
+    Incoming incoming_;
+    /// The spans of a swap of the live sequence's `L` cells, to `host`, with incoming_'s; false: no swap.
+    bool swap_spans(int64_t L, uint8_t* host, std::vector<KvSpan>& out, std::vector<KvSpan>& in);
+    /// stash_live's copy: the live sequence's `L` cells into `s.kv` and its chain (take_chain) into `s`; false: not
+    /// parked.
+    bool take_cells(Seq& s, int64_t keep_upto, int64_t L, bool has_end);
     /// The session holds `lender`'s first `cells` cells, the request's pictures and tag; `cells`.
     int64_t started(const Seq& lender, int64_t cells, const std::vector<ImgKey>& imgs, uint64_t tag);
     int64_t begun_ = -1;      // where the request continues the live conversation (-1: before any begin())
@@ -472,8 +497,10 @@ protected:
     uint64_t kv_range_bytes(int64_t lo, int64_t held) const override;
     void kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, uint8_t* out) const override;
     int64_t kv_unit() const override;
+    std::vector<KvSpan> kv_spans(int64_t cells, int64_t held, uint8_t* host, bool to_host) override;
 
 private:
+    std::vector<KvSpan> range_spans(int64_t lo, int64_t hi, int64_t held, uint8_t* host) const;
     /// One device region of the K/V cells.
     struct Part {
         void* dev;

@@ -403,6 +403,21 @@ void restore_thread_affinity(const ThreadAffinity& previous) {
 #endif
 }
 
+namespace {
+thread_local const ThreadAffinity* t_before_pin = nullptr;   // the thread's HostPin's
+}   // namespace
+
+HostPin::HostPin(int core) : prev_(core >= 0 ? pin_current_thread(core) : ThreadAffinity{}) {
+    if (prev_.valid) t_before_pin = &prev_;
+}
+
+HostPin::~HostPin() {
+    if (t_before_pin == &prev_) t_before_pin = nullptr;
+    restore_thread_affinity(prev_);
+}
+
+ThreadAffinity HostPin::before() { return t_before_pin != nullptr ? *t_before_pin : ThreadAffinity{}; }
+
 ExpertPool::ExpertPool(int n_workers, std::vector<int> cores) : wait_(platform::cpu_wait()) {
     if (cores.empty()) cores = CorePlacement(false).workers();
     n_ = n_workers > 0 ? n_workers : (int) cores.size();

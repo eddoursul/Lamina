@@ -153,8 +153,12 @@ void restore_thread_affinity(const ThreadAffinity& previous);
 /// made and destroyed on the thread that runs the loop.
 class HostPin {
 public:
-    explicit HostPin(int core) : prev_(core >= 0 ? pin_current_thread(core) : ThreadAffinity{}) {}
-    ~HostPin() { restore_thread_affinity(prev_); }
+    explicit HostPin(int core);
+    ~HostPin();
+    /// The calling thread's affinity before its HostPin (not `valid` without one).  Outside Windows a thread starts on
+    /// its creator's core: one whose copies must run beside the loop's restores this first.  A prompt's threads (the
+    /// second card's stage, the table rows) share the loop's core on purpose: off it, prompts took up to 3% longer.
+    static ThreadAffinity before();
     HostPin(const HostPin&) = delete;
     HostPin& operator=(const HostPin&) = delete;
 

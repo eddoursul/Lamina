@@ -36,6 +36,7 @@
 #include "lamina/core/family_layout.hpp"
 #include "lamina/core/gguf_loader.hpp"
 #include "lamina/core/gpu_select.hpp"
+#include "lamina/core/kv_spans.hpp"
 #include "lamina/core/model_check.hpp"
 #include "lamina/core/prompt_marks.hpp"
 #include "lamina/core/run_owned.hpp"
@@ -759,6 +760,8 @@ struct Engine {
     /// The current session's cells [lo, hi) between the GPUs and `host`, laid out as a copy of cells [lo, held)
     /// (kv_copy's for lo 0): each stage's attention layers, a layer's K then its V, a KV head's cells each.
     bool kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host);
+    /// The regions kv_range copies, in that order
+    std::vector<lamina::core::KvSpan> kv_spans(int64_t lo, int64_t hi, int64_t held, uint8_t* host);
     /// Cells [lo, hi) of a copy of `held` cells (kv_copy's layout) into `out`, laid out as kv_range lays them out.
     void kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, uint8_t* out) const;
     /// The current session's first `cells` K / V cells from session `src`'s, which keeps them: the start a
