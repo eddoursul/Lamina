@@ -42,6 +42,8 @@ size_t loan_keep(int dev);
 /// another graphics program draws on (or where NVML cannot say), the desktop's share of the engine's default reserves
 /// (core::kReserveDesktop - kReserveHeadless: 836 MiB)
 size_t vram_reserve(int dev);
+/// The least of it that a tight fit leaves: 256 MiB in place of kVramReserve, the desktop's share kept
+size_t least_reserve(int dev);
 /// --stage-reserve-mib: `dev`'s reserve= in bytes
 void set_vram_reserve(int dev, size_t bytes);
 /// What the reserve of `dev` keeps past kVramReserve, the amount the placement's own rules assume (negative: a

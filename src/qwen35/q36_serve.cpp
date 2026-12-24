@@ -1655,7 +1655,7 @@ void start(Args& o, const Model& m, std::vector<std::unique_ptr<Engine>>& stages
     E.bmtp = o.batch_mtp && E.n_sess > 1 && E.mtp_d > 0;
     if (o.batch_mtp && !E.bmtp)
         std::fprintf(stderr, "lamina: --batch-mtp needs --batch N (2 or more) and --drafts-per-step N: ignored\n");
-    if (E.mtp_d > 0) stages.back()->draft_tail();   // (the head's stage: the special tokens' rows past vocab.n)
+    if (E.mtp_d > 0) stages.back()->draft_subset();   // (the head's stage)
     if (o.warm) E.warmup();
 }
 

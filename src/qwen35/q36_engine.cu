@@ -632,16 +632,6 @@ void Engine::head_rows(const float* hn, int n, float* lg, int32_t* pk) {
     k_argmax<<<dim3(1, n), kThreads, 0, st>>>(lg, kArgBlocks, pk, amv, ami, true);
 }
 
-void Engine::draft_tail() {
-    on();
-    const lamina::core::DraftTail t = lamina::core::gather_draft_tail(m->head, vocab.tail, st);
-    if (t.rows.d == nullptr) return;
-    dtail = m->head;
-    static_cast<lamina::core::Mat&>(dtail) = t.rows;
-    dtail.lora = nullptr;
-    dtail_ids = t.ids;
-}
-
 void Engine::head_draft(const float* hn) {
     const auto& g = m->g;
     const int N = (int) g.n_embd;
@@ -652,6 +642,10 @@ void Engine::head_draft(const float* hn) {
         return;
     }
     quant(hn, N, 1, q8);
+    if (draft_head.on()) {
+        draft_head.pick(hn, q8, pick_m, p_draft, st);
+        return;
+    }
     Mat sub = hd;   // the head's first vocab.n rows: the matrix is row-major, so they are its first bytes
     sub.n_out = vocab.n;
     mmq(sub, q8, logits_m, 1);
@@ -661,7 +655,7 @@ void Engine::head_draft(const float* hn) {
     if (dtail.d != nullptr) mmq(dtail, q8, logits_m + vocab.n, 1);
     k_argmax<<<dim3(kArgBlocks, 1), kThreads, 0, st>>>(logits_m, n, pick_m, amv, ami, false);
     k_argmax<<<dim3(1, 1), kThreads, 0, st>>>(logits_m, kArgBlocks, pick_m, amv, ami, true);
-    if (dtail.d != nullptr) lamina::kernels::pick_tail(pick_m, vocab.n, dtail_ids, st);
+    if (dtail.d != nullptr) lamina::kernels::pick_tail(pick_m, vocab.n, draft_ids, st);
     if (draft_min_p > 0.f) k_pmax<<<1, 1024, 0, st>>>(logits_m, n, p_draft);
 }
 

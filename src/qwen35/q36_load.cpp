@@ -54,6 +54,12 @@ size_t vram_reserve(int dev) {
     return kVramReserve + (size_t) (lamina::core::gpu_default_reserve(dev) - lamina::core::kReserveHeadless);
 }
 
+size_t least_reserve(int dev) {
+    constexpr size_t least = (size_t) 256 << 20;
+    const size_t reserve = vram_reserve(dev);
+    return reserve > kVramReserve ? least + (reserve - kVramReserve) : std::min(reserve, least);
+}
+
 namespace {
 
 size_t row_bytes(int type, int64_t n) {

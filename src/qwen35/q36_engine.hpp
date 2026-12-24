@@ -31,6 +31,7 @@
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/cuda_host.hpp"
+#include "lamina/core/draft_head.hpp"
 #include "lamina/core/draft_tail.hpp"
 #include "lamina/core/family_layout.hpp"
 #include "lamina/core/gguf_loader.hpp"
@@ -556,11 +557,14 @@ struct Engine {
     /// The draft head: the MTP block's pick over --draft-vocab's subset of the vocabulary (the text's window on stage
     /// 0, the subset's head on the last stage) or over the whole of it
     lamina::spec::DraftVocab vocab;
-    Mat dtail;                      // the special tokens' rows past vocab.n (the last stage's; d null: none)
-    int32_t* dtail_ids = nullptr;   // their ids
-    bool draft_wide = false;        // this step's drafts over the whole vocabulary (the last stage's)
-    /// The subset's tail on the last stage: the model's special tokens past vocab.n, their rows of the head gathered
-    void draft_tail();
+    lamina::core::DraftHead draft_head;   // the subset's rows through a 2-bit copy, on the last stage; not on:
+    Mat dtail;                            // its product, with the special tokens' rows past vocab.n (d null: none)
+    int32_t* draft_ids = nullptr;         // the copy's tokens, or dtail's
+    bool draft_wide = false;              // this step's drafts over the whole vocabulary (the last stage's)
+    /// The subset's head on the last stage: the 2-bit copy where the card holds it and no adapter changes the head,
+    /// else the special tokens' rows gathered
+    void draft_subset();
+    bool draft_copy();
     // --spec-min-p: a draft whose probability under the draft head (p_draft, from head_draft) is below this ends the
     // step's drafts before it (0: every step makes --drafts-per-step drafts)
     float draft_min_p = 0.f;

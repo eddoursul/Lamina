@@ -339,6 +339,36 @@ void Engine::make_mtp() {
     p_draft = dzero<float>(1);
 }
 
+bool Engine::draft_copy() {
+    if (vocab.n <= 0 || m->head.lora != nullptr) return false;
+    std::vector<int32_t> toks((size_t) vocab.n);
+    std::iota(toks.begin(), toks.end(), 0);
+    toks.insert(toks.end(), vocab.tail.begin(), vocab.tail.end());
+    const int64_t n = (int64_t) toks.size();
+    size_t fr = 0, tot = 0;
+    CK(lamina::core::device_mem_info(&fr, &tot));
+    if (fr < lamina::core::DraftHead::need(n, m->head.n_in) + least_reserve(dev) + loan_keep(dev)) return false;
+    draft_ids = lamina::core::dalloc<int32_t>(toks.size());
+    CK(cudaMemcpy(draft_ids, toks.data(), toks.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    if (draft_head.make({m->head.type, m->head.n_in, n, m->head.d, draft_ids, true}, st) ==
+        lamina::core::DraftHead::Made::yes)
+        return true;
+    CK(lamina::core::dfree(draft_ids));
+    draft_ids = nullptr;
+    return false;
+}
+
+void Engine::draft_subset() {
+    on();
+    if (draft_copy()) return;
+    const lamina::core::DraftTail t = lamina::core::gather_draft_tail(m->head, vocab.tail, st);
+    if (t.rows.d == nullptr) return;
+    dtail = m->head;
+    static_cast<lamina::core::Mat&>(dtail) = t.rows;
+    dtail.lora = nullptr;
+    draft_ids = t.ids;
+}
+
 void Engine::make_sessions() {
     const auto& g = m->g;
     const size_t T = (size_t) tmax;
@@ -1344,8 +1374,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     for (size_t l = E.l0; l < E.l1; ++l) total_main += m.layers[l].stride * (size_t) ne + kWeightPad;
     bool mtp_only = false;
     if (slots <= 0 && vram_gib < 0 && m.has_mtp && total > budget2 && std::getenv("LAMINA_Q36_NO_MTP_CPU") == nullptr) {
-        const size_t small_reserve = reserve > kVramReserve ? ((size_t) 256 << 20) + (reserve - kVramReserve)
-                                                            : std::min(reserve, (size_t) 256 << 20);
+        const size_t small_reserve = least_reserve(E.dev);
         const size_t room = fr > small_reserve ? fr - small_reserve : 0;
         if (total_main + ((size_t) 64 << 20) <= budget2) {
             mtp_only = true;

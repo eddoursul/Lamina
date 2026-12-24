@@ -40,10 +40,11 @@ public:
         rows_ = {};
     }
     bool on() const { return copy_ != nullptr; }
-    std::size_t bytes() const {
-        using namespace lamina::kernels;
-        return on() ? draft_proxy_bytes(rows_.n, rows_.n_in) + draft_proxy_scratch_bytes(rows_.n) : 0;
+    /// The VRAM a copy of `n` rows of `n_in` values takes
+    static std::size_t need(int64_t n, int n_in) {
+        return lamina::kernels::draft_proxy_bytes(n, n_in) + lamina::kernels::draft_proxy_scratch_bytes(n);
     }
+    std::size_t bytes() const { return on() ? need(rows_.n, rows_.n_in) : 0; }
     /// The draft and its probability from the FP32 state (read by a BF16 head alone) and its q8_1 blocks.
     /// Graph-capturable.
     void pick(const float* x, const void* x_q8_1, int32_t* id, float* prob, cudaStream_t st) const {
