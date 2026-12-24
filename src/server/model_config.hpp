@@ -64,6 +64,7 @@ struct ModelFacts {
     /// Gemma 4, NemoChonk: a layer's routed experts' bytes (in layer_bytes too), some of which the engine keeps in
     /// pinned RAM where its cards do not hold the model, and their count
     std::vector<uint64_t> layer_expert_bytes;
+    std::vector<uint64_t> layer_expert_pad;   ///< what they take besides at their stride (Gemma 4's, NemoChonk's)
     int64_t n_expert = 0;
     bool bf16_experts = false;   ///< (Gemma 4's never stream: RamSplit::stream)
     int64_t draft_from = -1;

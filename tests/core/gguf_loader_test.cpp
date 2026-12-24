@@ -310,6 +310,21 @@ int main() {
                   expert_stride(GgmlType::Q4_K, GgmlType::Q4_K, 1440, 16) == 1440 &&
                   expert_stride(GgmlType::Q4_K, GgmlType::Q4_K, 1441, 16) == 1584,
               "an expert's stride in whole blocks of both its types");
+        lamina::TensorInfo up, down;   // 4 experts: 64 and 32 rows of IQ2_XXS and Q2_K, 66 and 84 bytes each
+        up.name = "blk.3.ffn_up_exps.weight";
+        up.type = GgmlType::IQ2_XXS;
+        up.shape = {256, 64, 4};
+        down.name = "blk.3.ffn_down_exps.weight";
+        down.type = GgmlType::Q2_K;
+        down.shape = {256, 32, 4};
+        lamina::core::ExpertTensors e;
+        e.add(down);
+        e.add(up);
+        const size_t one = 64 * 66 + 32 * 84;
+        check(e.bytes == 4 * one && e.gu_type == GgmlType::IQ2_XXS && e.d_type == GgmlType::Q2_K &&
+                  e.pad(4) == 4 * (expert_stride(e.gu_type, e.d_type, one, lamina::core::kExpertAlign) - one) &&
+                  e.pad(0) == 0 && lamina::core::ExpertTensors{}.pad(4) == 0,
+              "a layer's experts: their tensors' bytes and what their strides add");
 
         int devices = 0;
         if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {

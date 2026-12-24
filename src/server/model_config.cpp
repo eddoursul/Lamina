@@ -9,6 +9,7 @@
 #include "lamina/core/control_vector.hpp"
 #include "lamina/core/expert_split.hpp"
 #include "lamina/core/family_layout.hpp"
+#include "lamina/core/gguf_loader.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/model_check.hpp"
 #include "lamina/core/peer_link.hpp"
@@ -229,7 +230,8 @@ std::string_view host_tensor(ModelFamily f) {
 ModelFacts read_model(const std::string& path, bool table_apart) {
     ModelFacts m;
     std::optional<inkling2::Geometry> ink;   // (Inkling 2's, read from the first shard)
-    int64_t trunk_layers = -1;               // (NemoChonk's: the layers after them its MTP block's)
+    std::vector<core::ExpertTensors> experts;
+    int64_t trunk_layers = -1;   // (NemoChonk's: the layers after them its MTP block's)
     for (const std::string& s : gguf_split_paths(path, table_apart))
         m.shards.push_back(absolute_path(s));   // a missing shard throws
     m.path = m.shards.front();
@@ -261,7 +263,10 @@ ModelFacts read_model(const std::string& path, bool table_apart) {
                     if (m.layer_bytes.size() <= l) m.layer_bytes.resize(l + 1);
                     if (m.layer_expert_bytes.size() <= l) m.layer_expert_bytes.resize(l + 1);
                     m.layer_bytes[l] += tensor_payload_bytes(t);
-                    if (exps) m.layer_expert_bytes[l] += tensor_payload_bytes(t);
+                    if (!exps) continue;
+                    m.layer_expert_bytes[l] += tensor_payload_bytes(t);
+                    if (experts.size() <= l) experts.resize(l + 1);
+                    experts[l].add(t);
                 }
             }
         }
@@ -298,6 +303,7 @@ ModelFacts read_model(const std::string& path, bool table_apart) {
         m.layer_bytes.resize((size_t) trunk_layers);
         m.layer_expert_bytes.resize((size_t) trunk_layers);
     }
+    for (const core::ExpertTensors& e : experts) m.layer_expert_pad.push_back(e.pad(m.n_expert));
     if (m.layer_full.empty() && m.layer_cell_bytes.size() != m.layer_bytes.size()) m.layer_bytes.clear();
     return m;
 }
@@ -1291,6 +1297,11 @@ void ModelReport::split_bytes(SplitPlan& p) const {
     }
     b.experts = m.layer_expert_bytes;
     b.experts.resize(nl);   // (a dense model's: none)
+    for (size_t l = 0; l < std::min(nl, m.layer_expert_pad.size()); ++l) {
+        p.on_card += (double) m.layer_expert_pad[l];
+        b.weights[l] += m.layer_expert_pad[l];
+        b.experts[l] += m.layer_expert_pad[l];
+    }
     b.held.clear();
     b.placed.clear();
     b.n_expert = std::max<int64_t>(1, m.n_expert);
@@ -1386,7 +1397,7 @@ void ModelReport::split_cards(const SplitPlan& p) {   // each card its layers, t
         double weights = last ? (double) p.split.last : 0.0, states = 0.0,
                cell = (double) (p.card_cell + (last ? p.split.last_cell : 0));
         for (size_t l = (size_t) lo; l < (size_t) hi; ++l) {
-            weights += (double) (m.layer_bytes[l] - p.split.ram_bytes(l));
+            weights += (double) (p.split.weights[l] - m.layer_state_bytes[l] - p.split.ram_bytes(l));
             states += (double) m.layer_state_bytes[l];
             cell += (double) p.split.per_cell[l];
         }

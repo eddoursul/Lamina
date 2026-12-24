@@ -579,7 +579,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
         y.L = K::native_expert_layout((int) tg->type, (int) td->type, g.n_embd, g.n_ff);
         const size_t gsz = (size_t) g.n_ff * y.L.gu_row, dsz = (size_t) g.n_embd * y.L.d_row;
         // a stride in whole blocks of both parts' types (MMQ steps over the experts by blocks), 16-byte aligned
-        y.stride = lamina::core::expert_stride(y.L.gu_type, y.L.d_type, y.L.bytes, 16);
+        y.stride = lamina::core::expert_stride(y.L.gu_type, y.L.d_type, y.L.bytes, lamina::core::kExpertAlign);
         y.src_g = gm.shard(sg).tensor_data(*tg);
         y.src_u = gm.shard(su).tensor_data(*tu);
         y.src_d = gm.shard(sd).tensor_data(*td);

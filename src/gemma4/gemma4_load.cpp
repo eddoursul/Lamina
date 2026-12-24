@@ -36,7 +36,6 @@ using Clock = std::chrono::steady_clock;
 namespace {
 
 constexpr int kReadAheadThreads = 8;   // the file's reads in flight (GgufLoader::read_ahead)
-constexpr size_t kExpertAlign = 256;   // an expert blob's alignment
 
 constexpr const char* kWeights = "Gemma 4's weights";   // (the uploads' errors name them)
 
@@ -88,7 +87,7 @@ bool experts(Loader& L, const Geometry& g, int64_t l, Layer& y, lamina::core::Ma
     const lamina::TensorInfo* td = L.find(p + "ffn_down_exps.weight");
     y.gl = K::native_expert_layout((int) tg->type, (int) td->type, g.n_embd, g.n_ff_exp);
     y.gl.act = lamina::kernels::ExpertAct::gelu;
-    y.ex.stride = lamina::core::expert_stride(y.gl.gu_type, y.gl.d_type, y.gl.bytes, kExpertAlign);
+    y.ex.stride = lamina::core::expert_stride(y.gl.gu_type, y.gl.d_type, y.gl.bytes, lamina::core::kExpertAlign);
     y.ex.n = (int) g.n_expert;
     return L.expert_blobs(p + "ffn_gate_up_exps.weight", y.gl.down_off, p + "ffn_down_exps.weight",
                           y.gl.bytes - y.gl.down_off, y.ex, ram, "Gemma 4's experts", err);
@@ -128,6 +127,7 @@ RamSplit split_bytes(const lamina::GgufModel& gm, const Model& m, const Placemen
     b.experts.assign(nl, 0);
     b.n_expert = std::max<int64_t>(1, g.n_expert);
     b.last = draft_bytes + (uint64_t) kMaxT * g.n_vocab * sizeof(float);   // (the logits too)
+    std::vector<lamina::core::ExpertTensors> experts(nl);
     bool floats = false, bf16_experts = false;   // (as init finds them: the router is read as floats)
     for (size_t si = 0; si < gm.size(); ++si)
         for (const lamina::TensorInfo& t : gm.shard(si).tensors()) {
@@ -139,11 +139,15 @@ RamSplit split_bytes(const lamina::GgufModel& gm, const Model& m, const Placemen
             bf16_experts = bf16_experts || (t.type == lamina::GgmlType::BF16 && exps);
             if (const int64_t l = lamina::block_layer(t.name); l >= 0 && l < (int64_t) nl) {
                 b.weights[(size_t) l] += n;
-                if (t.name.ends_with("_exps.weight")) b.experts[(size_t) l] += n;
+                if (t.name.ends_with("_exps.weight")) experts[(size_t) l].add(t);
             } else b.last += n;
         }
-    for (size_t l = 0; l < nl; ++l)
+    for (size_t l = 0; l < nl; ++l) {
         (g.full((int64_t) l) ? b.per_cell : b.weights)[l] += cell_bytes(g, (int64_t) l, m.kv_q8);
+        const uint64_t pad = experts[l].pad(b.n_expert);
+        b.weights[l] += pad;
+        b.experts[l] = experts[l].bytes + pad;
+    }
     const int rows = std::max(kMaxT, chunk);
     if (devs.size() > 1) b.last += split_embed_bytes(g, rows);
     b.speed = where.speed;

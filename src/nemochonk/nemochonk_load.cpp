@@ -38,7 +38,6 @@ namespace {
 using Loader = lamina::core::CardLoader;
 
 constexpr int kReadAheadThreads = 8;   // the file's reads in flight (GgufLoader::read_ahead)
-constexpr size_t kExpertAlign = 256;   // an expert blob's alignment
 constexpr const char* kExpertsName = "Mistral 5 Nano's experts";
 
 bool is_experts(const std::string& n) { return n.ends_with("_exps.weight"); }
@@ -136,7 +135,7 @@ bool experts(Loader& L, const Geometry& g, int64_t l, Layer& y, lamina::core::Ma
         K::ungated_layout(K::native_expert_layout((int) tu->type, (int) td->type, g.n_latent, g.n_ff_exp[(size_t) l]));
     y.gl.act = K::ExpertAct::relu2;
     y.gl.act_beta = kReluClamp;
-    y.ex.stride = lamina::core::expert_stride(y.gl.gu_type, y.gl.d_type, y.gl.bytes, kExpertAlign);
+    y.ex.stride = lamina::core::expert_stride(y.gl.gu_type, y.gl.d_type, y.gl.bytes, lamina::core::kExpertAlign);
     y.ex.n = (int) g.n_expert;
     if (!cards.empty()) {   // (an expert split's trunk layer)
         for (size_t s = 0; s < devs.size(); ++s) {
@@ -188,6 +187,7 @@ lamina::core::RamSplit split_bytes(const lamina::GgufModel& gm, const lamina::Gg
     b.n_expert = std::max<int64_t>(1, g.n_expert);
     b.last_from = (int) nl - 1;
     b.last = (uint64_t) kMaxT * g.n_vocab * sizeof(float);   // (the logits)
+    std::vector<lamina::core::ExpertTensors> exps(nl + 1);   // (the MTP block's after the layers')
     for (size_t si = 0; si < gm.size(); ++si)
         for (const lamina::TensorInfo& t : gm.shard(si).tensors()) {
             if (t.name == "token_embd.weight") continue;   // (pinned RAM)
@@ -195,18 +195,28 @@ lamina::core::RamSplit split_bytes(const lamina::GgufModel& gm, const lamina::Gg
             const int64_t l = lamina::block_layer(t.name);
             if (l >= 0 && l < (int64_t) nl) {
                 b.weights[(size_t) l] += n;
-                if (is_experts(t.name)) b.experts[(size_t) l] += n;
-            } else if (l < 0 || mtp_file == &gm) b.last += n;   // (the file's MTP block where it drafts)
+                if (is_experts(t.name)) exps[(size_t) l].add(t);
+            } else if (l < 0 || mtp_file == &gm) {   // (the file's MTP block where it drafts)
+                b.last += n;
+                if (is_experts(t.name)) exps[nl].add(t);
+            }
         }
     const int chunk = std::max(kMaxT, rows);
     if (mtp_file != nullptr) {   // (a head's file: its block alone, the trunk's embedding and head read)
         if (mtp_file != &gm)
-            for (const lamina::TensorInfo& t : mtp_file->shard(0).tensors())
-                if (lamina::block_layer(t.name) >= 0) b.last += lamina::tensor_payload_bytes(t);
+            for (const lamina::TensorInfo& t : mtp_file->shard(0).tensors()) {
+                if (lamina::block_layer(t.name) < 0) continue;
+                b.last += lamina::tensor_payload_bytes(t);
+                if (is_experts(t.name)) exps[nl].add(t);
+            }
+        b.last += exps[nl].pad(b.n_expert);
         b.last_cell = cell_bytes(g, m.kv_q8);
         b.last += mtp_buffer_bytes(g.n_embd, chunk);
     }
     for (size_t l = 0; l < nl; ++l) {
+        const uint64_t pad = exps[l].pad(b.n_expert);
+        b.weights[l] += pad;
+        b.experts[l] = exps[l].bytes + pad;
         if (g.attn((int64_t) l)) b.per_cell[l] = cell_bytes(g, m.kv_q8);
         else
             b.weights[l] += layer_state_bytes(g) +

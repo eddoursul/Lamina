@@ -40,7 +40,9 @@ inline Mat mat_shape(const TensorInfo& t) {
 
 /// A routed expert's stride in an array of them: `bytes` (its blob, with whatever a path keeps after it) rounded up to
 /// whole blocks of both its matrices' types (the expert kernels step from one expert to the next by blocks) and to
-/// `align` - each path's own, since another moves the blobs
+/// `align` (a mix of formats whose blocks share few factors loses up to that common multiple an expert: kExpertAlign
+/// unless a kernel needs more)
+inline constexpr size_t kExpertAlign = 16;
 inline size_t expert_stride(int gu_type, int d_type, size_t bytes, size_t align) {
     auto block = [](int type) {
         int elems = 0, b = 0;
@@ -49,6 +51,21 @@ inline size_t expert_stride(int gu_type, int d_type, size_t bytes, size_t align)
     const size_t unit = std::lcm(std::lcm(block(gu_type), block(d_type)), align);
     return (bytes + unit - 1) / unit * unit;
 }
+
+/// A layer's routed experts as a file holds them, and the bytes they take at their stride
+struct ExpertTensors {
+    uint64_t bytes = 0;              ///< the tensors'
+    int gu_type = -1, d_type = -1;   ///< the gate and up rows' format, the down rows'
+    void add(const TensorInfo& t) {
+        bytes += lamina::tensor_payload_bytes(t);
+        (t.name.find("_down_") != std::string::npos ? d_type : gu_type) = (int) t.type;
+    }
+    /// What `n` experts take besides, each at expert_stride's kExpertAlign
+    uint64_t pad(int64_t n) const {
+        if (n <= 0 || bytes == 0) return 0;
+        return (uint64_t) n * expert_stride(gu_type, d_type, (size_t) (bytes / (uint64_t) n), kExpertAlign) - bytes;
+    }
+};
 
 /// Whether tensor_floats reads `t`: F32, BF16, F16, or Q8_0 of whole blocks (the rule the file checks hold a path's
 /// float vectors to).
