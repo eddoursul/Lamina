@@ -52,4 +52,9 @@ inline constexpr double beside_pool_us(double run_us, double gone_us, double mea
     return run_us < min_us || mean_us < kBesideMeanUs ? 0.0 : std::max(0.0, run_us - gone_us - kBesideReserveUs);
 }
 
+/// A layer's missed bytes from which the tiers take their shares: below them the CPU pool is through before a tier's
+/// round trip (~100 us; it reads most formats at ~45 GB/s).  It decodes the trellis types at a third of that: a tier is
+/// the quicker one for any miss of theirs.
+inline constexpr uint64_t default_tier_min_bytes(bool trellis) noexcept { return trellis ? 0 : 4ull << 20; }
+
 }   // namespace lamina::core

@@ -11,6 +11,7 @@
 #include "lamina/artifact/drafter.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_split.hpp"
+#include "lamina/core/adaptive_policy.hpp"
 #include "lamina/core/adaptive_tier.hpp"
 #include "lamina/core/control_vector.hpp"
 #include "lamina/core/cuda_fault.hpp"
@@ -1788,8 +1789,10 @@ int FlashEngine::make_tiers() {
             std::fprintf(stderr, "lamina: the profile fill: %s\n", err.c_str());
             return 1;
         }
-        drive.d.tier_min_bytes = (uint64_t) (o.second_gpu_min_mb * kMiB);
         drive.clocks = &clocks;
+        drive.d.tier_min_bytes = o.second_gpu_min_mb < 0
+                                     ? lamina::core::default_tier_min_bytes(lamina::is_trellis(lay.fmt[0].gu_type))
+                                     : (uint64_t) (o.second_gpu_min_mb * kMiB);
         // an expert's time in the CPU pool, by its bytes at ~50 GB/s (IQ3_S's 2 MB: 0.04 ms; measured 0.04-0.06)
         drive.expert_ms = (double) lay.total / (double) (g.n_layers * g.n_expert) / 50e9 * 1e3;
         // the tiers that work, in order: the first takes the prompt path's share and the split

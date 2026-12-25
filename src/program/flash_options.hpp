@@ -143,8 +143,8 @@ struct Options {
     /// default (empty): 1,536 MiB on a GPU the desktop or another graphics program uses, 512 on a headless one
     /// (gpu_select.hpp's probe)
     std::vector<double> second_gpu_reserve_mib;
-    double second_gpu_min_mb = 4.0;   ///< a layer's misses from which the tiers take
-                                      ///< their shares (smaller: the CPU is quicker)
+    double second_gpu_min_mb = -1;   ///< a layer's misses from which the tiers take their shares (smaller: the CPU is
+                                     ///< quicker; -1: core::default_tier_min_bytes)
     /// per layer, the likeliest experts no GPU holds copied ahead in the RAM's idle time (0 = off).  Default (empty):
     /// 12 MiB to a GPU whose link the probe measured at 20 GB/s or more (the 5070 Ti's x16, 46-55 GB/s), none to a
     /// slower one: 4 MiB into the 5060 Ti's x4 (~7 GB/s) made UD-Q4_K_XL's code and after-16K text 6% slower

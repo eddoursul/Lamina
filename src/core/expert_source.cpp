@@ -137,7 +137,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     }
     for (int q = 0; q < nd; ++q) d.last_of[(size_t) ids[distinct[q]]] = -1;   // (all -1 again for the next layer)
     // The tiers take this layer's shares only when the layer's misses are big enough that the CPU would need longer
-    // for all of them than their round trip (~100 us: ~4 MB of experts at the pool's ~45 GB/s); otherwise they would
+    // for all of them than their round trip (default_tier_min_bytes); otherwise they would
     // only add their latency.  Their rows reach the main GPU through the sink.
     GpuPlanSink* const S2 = NT > 0 && plan.tier_flag[0] != nullptr ? &plan : nullptr;
     bool tier_used = false;

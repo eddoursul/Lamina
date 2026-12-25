@@ -64,8 +64,8 @@ const std::vector<OptionHelp>& engine_options() {
         {"--clocks-lead", "TIME", S,
          "Flash-Next: request clock locks this long before prompt processing ends (default: at the last chunk)"},
         {"--tier-min", "SIZE", S,
-         "Flash-Next: a layer's missed experts from which the tiers take their shares (default 4M; below it the CPU "
-         "is quicker than their ~100 us round trip)"},
+         "Flash-Next: a layer's missed experts from which the tiers take their shares (default 4M, any with trellis "
+         "experts; below it the CPU is quicker than their ~100 us round trip)"},
         {"--no-tier-adapt", "", S,
          "Flash-Next: the tiers keep the experts the start placed, while the main GPU's go on adapting "
          "(--tier-adapt: every card adapts, the default)"},
