@@ -45,10 +45,11 @@ starts from a profile that ranks all 24,576 experts by how often the model route
 While the model runs, the engine counts which experts the conversation routes to. Every round (`--adapt-every 1` in
 the configs) each GPU's adaptive tier ranks the counts, older ones decayed, and replaces its least-used experts with
 more-used ones it lacks, up to 96 an update. The copies go out while the GPU's link carries nothing else: between
-layers for the main GPU, between passes for the tiers. A tier's copies also run into the next pass, the longer the
-more the CPU computes. An expert that a later tier holds counts a quarter of its use, since moving it would only shift
-work from one GPU to another, while the link could bring one that the CPU computes. A tier counts it at half where the
-GPUs hold every expert: it then unloads the last one, which most layers wait for.
+layers for the main GPU (beside tiers, also while the CPU works long on a layer), between passes for the tiers. A
+tier's copies also run into the next pass, the longer the more the CPU computes. An expert that a later tier holds
+counts a quarter of its use, since moving it would only shift work from one GPU to another, while the link could bring
+one that the CPU computes. A tier counts it at half where the GPUs hold every expert: it then unloads the last one,
+which most layers wait for.
 
 The first tier also gets the next layer's likely experts ahead of time: on a side branch of each layer, the next
 layer's router runs on an estimate of its input, and while the RAM is idle the likeliest experts no GPU holds are

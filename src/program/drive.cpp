@@ -45,6 +45,36 @@ double tier1_rate(const Drive* t) {
     return r > 0 ? r : 5e6;
 }
 
+/// The first tier's next piece, `us` long.
+void send_piece(Drive* t, double us) {
+    if (us > 0 && !t->tier1->pump_bytes((uint64_t) (tier1_rate(t) * us / 1e3), t->tier_err)) {
+        t->d.failed = true;
+        t->d.fail = t->tier_err.c_str();
+    }
+}
+
+double beside_min_us() {
+    static const double us = [] {
+        const char* v = std::getenv("LAMINA_COPY_BESIDE_POOL");
+        return v != nullptr ? std::max(0.0, std::atof(v)) : lamina::core::kBesideMinUs;
+    }();
+    return us;
+}
+
+double& run_avg(Drive* t, int64_t experts) {
+    return t->run_us[(size_t) (t->win_t * (t->max_experts + 1) + std::min(experts, t->max_experts))];
+}
+
+/// The pool has started on `experts` (ExpertDispatch::beside_pool).
+void pool_started(void* user, int experts) {
+    Drive* t = (Drive*) user;
+    const double gone = std::chrono::duration<double, std::micro>(Clock::now() - t->pool_at).count();
+    const double mean_us = 1e3 * t->pool_ms / (double) t->n_layers;
+    const double us = lamina::core::beside_pool_us(run_avg(t, experts), gone, mean_us, beside_min_us());
+    t->window_beside_us += us;
+    send_piece(t, us);
+}
+
 /// --second-gpu-sleep-us, before a window: the round before it into each such tier's averages, then its state.
 /// Without a tier at work the pool would need the round's own time plus kAbsorb of the tier's experts at the pool's
 /// marginal cost: the first tier's prefetch takes the others at once (0.34 of IQ3_S's reached the CPU on thinking
@@ -137,6 +167,8 @@ void drive_predict(void* user, int64_t layer, const int32_t* ids, const float* w
 
 void drive_window(Drive* t, int T, bool prompt) {
     tier_power(t);   // (the round before this window)
+    if (!t->beside_us.empty()) average(t->beside_us[(size_t) t->win_t], t->window_beside_us);
+    t->window_beside_us = 0;
     t->win_prompt = prompt;
     t->win_t = T;
     t->rows_at = Clock::time_point{};
@@ -154,7 +186,7 @@ void drive_window(Drive* t, int T, bool prompt) {
         }
         return;
     }
-    double us = 0;
+    double us = t->beside_us.empty() ? 0.0 : t->beside_us[(size_t) T];
     for (int64_t l = 1; l < t->n_layers; ++l)
         us += std::max(0.0, t->ring_us[(size_t) (T * t->n_layers + l)] - kLinkReserveUs);
     t->tier1->stage((uint64_t) (1.25 * tier1_rate(t) * us / 1e3));
@@ -165,10 +197,16 @@ void drive_rows_in(void* user, int64_t layer) {
     if (t->tier1 == nullptr || t->burst || t->d.failed || layer + 1 >= t->n_layers) return;
     const double us = t->ring_us[(size_t) (t->win_t * t->n_layers + layer + 1)] - kLinkReserveUs -
                       std::chrono::duration<double, std::micro>(Clock::now() - t->rows_at).count();
-    if (us > 0 && !t->tier1->pump_bytes((uint64_t) (tier1_rate(t) * us / 1e3), t->tier_err)) {
-        t->d.failed = true;
-        t->d.fail = t->tier_err.c_str();
-    }
+    send_piece(t, us);
+}
+
+void drive_beside_pool(Drive* t, int max_t, int64_t max_experts) {
+    if (beside_min_us() <= 0) return;
+    t->max_experts = max_experts;
+    t->run_us.assign((size_t) ((max_t + 1) * (max_experts + 1)), 0.0);
+    t->beside_us.assign((size_t) (max_t + 1), 0.0);
+    t->d.beside_pool = &pool_started;
+    t->d.beside_user = t;
 }
 
 bool pump_gap(Drive* t, std::string& err, bool all) {
@@ -228,8 +266,12 @@ void drive_pool_multi(void* user, const float* x_f, const int32_t* ids, const fl
         const double gap = std::chrono::duration<double, std::milli>(a - t->tail_at).count();
         if (gap < 20.0) average(t->gap_ms, gap);
     }
+    const int64_t experts0 = t->d.multi_misses;
+    t->pool_at = a;
     lamina::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out);
     t->rows_at = Clock::now();
+    if (const int64_t experts = t->d.multi_misses - experts0; experts > 0 && !t->run_us.empty())
+        average(run_avg(t, experts), std::chrono::duration<double, std::micro>(t->rows_at - a).count());
     t->cpu_ms += std::chrono::duration<double, std::milli>(t->rows_at - a).count();
     ++t->calls;
     // the routing trace (--dump-routing): per row of the window, drafts too, int32 layer, int32 k, k int32 ids and k

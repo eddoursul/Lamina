@@ -6,6 +6,7 @@
 
 using lamina::core::adaptive_move_less;
 using lamina::core::AdaptiveMoveOrder;
+using lamina::core::beside_pool_us;
 using lamina::core::copies_ms;
 using lamina::core::lower_share;
 
@@ -55,6 +56,13 @@ int main() {
     check(copies_ms(2.0, 30.0) > copies_ms(2.0, 3.0) && copies_ms(1.5, 30.0) > copies_ms(2.0, 3.0),
           "they take more time the longer the pool works, in a shorter gap too");
     check(copies_ms(2.0, 30.0, 0.0) == copies_ms(2.0, 3.0, 0.0), "without the pool's part the gap alone counts");
+
+    check(beside_pool_us(0.0, 0.0, 500.0) == 0.0 && beside_pool_us(120.0, 0.0, 500.0) == 0.0,
+          "no copies beside the pool where its work is short or unknown");
+    check(beside_pool_us(800.0, 50.0, 60.0) == 0.0, "nor in a long layer of a window with little work");
+    const double beside = beside_pool_us(800.0, 50.0, 500.0);
+    check(beside > 0.0 && beside < 750.0, "beside long work they end before the CPU's rows go back");
+    check(beside_pool_us(800.0, 790.0, 500.0) == 0.0, "none starts near the work's end");
 
     return failures == 0 ? 0 : 1;
 }

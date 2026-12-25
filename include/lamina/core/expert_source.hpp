@@ -207,6 +207,9 @@ struct ExpertDispatch {
     int64_t tier_skipped = 0;      ///< layers the CPU took the tiers' shares of (it was quicker)
     uint64_t tier_min_bytes = 0;   ///< a layer's miss bytes from which the tiers take their shares
     std::string tier_err;          ///< `fail` points here when a tier's GPU failed
+    /// Runs on the calling thread once the pool has started on a layer's `experts` and the tiers have their shares.
+    void (*beside_pool)(void* user, int experts) = nullptr;
+    void* beside_user = nullptr;
     /// Set when the dispatch could not produce an answer.  The window's ring has no error channel, so this is
     /// where a source failure surfaces: the driver checks it after the window rather than the engine computing
     /// from a half-filled `out`.

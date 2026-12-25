@@ -305,8 +305,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         const int32_t (*starts)[kMaxWindowEntries + 1];
         const int32_t (*entries)[kMaxWindowEntries];
         float* out;
+        int njobs;
         bool ok;
-    } s2{&d, (int) n_tok, n2g, g2_slot, g2_start, g2_ent, out, true};
+    } s2{&d, (int) n_tok, n2g, g2_slot, g2_start, g2_ent, out, njobs, true};
     void (*submit2)(void*) = [](void* p) {
         Submit2& s = *(Submit2*) p;
         GpuPlanSink& S = *s.d->plan;
@@ -324,13 +325,14 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                                                               S.tier_flag[t], S.ring, s.d->tier_err);
             if (s.ok) S.tier_ring[t] = S.ring;
         }
+        if (s.ok && s.njobs > 0 && s.d->beside_pool != nullptr) s.d->beside_pool(s.d->beside_user, s.njobs);
     };
     bool shares = false;
     for (int t = 0; t < NT; ++t) {
         shares = shares || n2g[t] > 0;
         d.tiers[t].groups += n2g[t];
     }
-    if (!shares) submit2 = nullptr;
+    if (!shares && (njobs == 0 || d.beside_pool == nullptr)) submit2 = nullptr;
     pt("run", njobs);
     d.pool->run_native(lay.fmt[(size_t) d.layer], d.jobs_multi.data(), njobs, submit2, &s2);
     if (!s2.ok) {

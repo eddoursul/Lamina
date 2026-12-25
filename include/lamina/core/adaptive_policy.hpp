@@ -1,6 +1,7 @@
 // Ordering primitives shared by the adaptive tier and its focused host-side regression test.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 
 namespace lamina::core {
@@ -39,6 +40,16 @@ inline constexpr float lower_share(bool first_card, bool gpus_hold_all) noexcept
 inline constexpr double kGapPart = 1.3, kPoolPart = 0.3;
 inline constexpr double copies_ms(double gap_ms, double pool_ms, double pool_part = kPoolPart) noexcept {
     return kGapPart * gap_ms + pool_part * pool_ms;
+}
+
+/// How long the main GPU's copies may run beside the CPU pool in a layer, in us: `run_us` is the pool's expected time
+/// there (0: unknown), `gone_us` of it past.  They end before the CPU's rows take the same link, and work shorter than
+/// `min_us` is left alone: a copy slows the pool's reads of the RAM.  So is every layer while the pool's mean time a
+/// layer, `mean_us`, is under `kBesideMeanUs`: the GPUs then hold nearly all a text uses, and more copies gain nothing.
+inline constexpr double kBesideMinUs = 300, kBesideMeanUs = 100, kBesideReserveUs = 100;
+inline constexpr double beside_pool_us(double run_us, double gone_us, double mean_us,
+                                       double min_us = kBesideMinUs) noexcept {
+    return run_us < min_us || mean_us < kBesideMeanUs ? 0.0 : std::max(0.0, run_us - gone_us - kBesideReserveUs);
 }
 
 }   // namespace lamina::core

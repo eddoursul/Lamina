@@ -1930,6 +1930,8 @@ int FlashEngine::make_tiers() {
     for (TierSlot& ts : tiers) ts.adapt.set_decay(o.adapt_decay);
     drive.n_layers = g.n_layers;
     drive.ring_us.assign((size_t) ((lamina::kernels::kVerifyMaxT + 1) * g.n_layers), 0.0);
+    if (tier.on() && !drive.burst && !tier.guarded())
+        drive_beside_pool(&drive, lamina::kernels::kVerifyMaxT, lamina::kernels::kVerifyMaxT * g.n_expert_used);
     return 0;
 }
 

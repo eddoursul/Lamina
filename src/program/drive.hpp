@@ -33,15 +33,21 @@ struct Drive {
     /// own transfers there (the router's rows and doorbell to the host, the CPU's rows to the combine) by 20-60 us a
     /// layer.  So they go out in pieces while the link has nothing else to carry: once a layer's CPU rows are in, as
     /// much as lands before the next layer's router writes to the host (that layer's running average of the time from
-    /// the previous layer's CPU rows to its ring, by window size, less the time since and `kLinkReserveUs`).  A
-    /// window's moves are staged before it (`drive_window`).  Without a second GPU the pieces cannot carry what the
-    /// tier moves (the CPU takes every miss; pieces during the pool too slowed its RAM reads): `burst`, a window's
-    /// start sends all the queued moves, and an update waits for the previous one's.
+    /// the previous layer's CPU rows to its ring, by window size, less the time since and `kLinkReserveUs`), and
+    /// beside the pool where it works long on a layer (`drive_beside_pool`).  A window's moves are staged before it
+    /// (`drive_window`).  Without a second GPU the pieces cannot carry what the tier moves (the CPU takes every miss):
+    /// `burst`, a window's start sends all the queued moves, and an update waits for the previous one's.
     lamina::core::AdaptiveTier* tier1 = nullptr;
     /// Where the host and the pool's workers run: checked before each window, once a second (CorePlacement::tick).
     lamina::kernels::cpu::CorePlacement* placement = nullptr;
     bool burst = false;
     std::vector<double> ring_us;   // by window size and layer
+    /// Running averages for the pieces beside the pool (empty: none go): `run_us`, a layer's dispatch by window size
+    /// and experts the pool computes, up to `max_experts`; `beside_us`, by window size, the time a window's pieces got.
+    std::vector<double> run_us, beside_us;
+    int64_t max_experts = 0;
+    double window_beside_us = 0;   // this window's so far
+    Clock::time_point pool_at{};   // this layer's dispatch began
     Clock::time_point rows_at{};   // this window's last CPU rows (none yet: the epoch)
     int win_t = 0;                 // this window's tokens
     bool win_prompt = false;       // ... are a prompt's (the serve loop's feed)
@@ -129,6 +135,10 @@ void drive_window(Drive* t, int T, bool prompt = false);
 
 /// A layer's CPU rows are in (Verifier::set_rows_in): the first tier's piece that lands before the next router.
 void drive_rows_in(void* user, int64_t layer);
+
+/// The first tier's pieces beside the pool, for windows of up to `max_t` tokens and `max_experts` experts a layer
+/// (LAMINA_COPY_BESIDE_POOL: the shortest pool time in us, 0 none).  Not for a tier whose copies block the host.
+void drive_beside_pool(Drive* t, int max_t, int64_t max_experts);
 
 /// The GPU tiers' queued moves that end before the next window's first pool, or all of them; each tier on its own GPU,
 /// link and copy engine, at its own rate.
