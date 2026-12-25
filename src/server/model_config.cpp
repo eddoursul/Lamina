@@ -1608,6 +1608,13 @@ void ModelReport::pictures() {
              : "on the CPU (" + (jget(v, "threads").is_null() ? std::string("its default") : str_of(v["threads"])) +
                    " threads)"));
 }
+
+/// What the file check reads of `c`'s engine arguments, its path starting where the engine's do (config_base)
+core::FileCheckOptions config_check_options(const json& c) {
+    core::FileCheckOptions o = core::file_check_options(engine_args(c));
+    o.ple_gguf = config_path(c, o.ple_gguf);
+    return o;
+}
 }   // namespace
 
 ModelCheck check_model(const json& c, const std::vector<GpuInfo>& gpus) {
@@ -1615,7 +1622,7 @@ ModelCheck check_model(const json& c, const std::vector<GpuInfo>& gpus) {
     const std::string path = model_file(c);
     ModelFacts m;
     try {
-        m = read_model(path, !core::file_check_options(engine_args(c)).ple_gguf.empty());
+        m = read_model(path, !config_check_options(c).ple_gguf.empty());
     } catch (const std::exception& e) {
         out.refused = e.what();
         out.stops.push_back(path + ": " + e.what());
@@ -1635,7 +1642,7 @@ ModelCheck check_model(const json& c, const std::vector<GpuInfo>& gpus) {
         json probe = c;
         (void) resolve_draft_layer(probe, m.arch);
         (void) resolve_drafter(probe, m.arch);
-        m.unsupported = core::model_file_problem(m.path, core::file_check_options(engine_args(probe)));
+        m.unsupported = core::model_file_problem(m.path, config_check_options(probe));
     }
     if (!m.unsupported.empty()) {   // (where it would run and what it would take: moot)
         out.refused = m.unsupported;
