@@ -20,10 +20,13 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+#include "exact_float.cuh"
+#include "fwht.cuh"
 #include "hit_plan.cuh"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/geometry.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
+#include "lamina/kernels/cpu/hadamard.hpp"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
@@ -98,41 +101,63 @@ __device__ __forceinline__ void route_token(const float* __restrict__ logits, in
 // ring's number, and the plan of the main GPU's hits (hit_plan_block).  In place of the gemv, the top K,
 // doorbell_publish and verify_hit_plan.  A template of the routing's shape (NE experts, K picks: with_routing).
 //
-// The rows' forms: a mapped copy; or their q8_1 blocks for the GPUs' experts (quantize_q8_1_rows) and ggml's Q8_K
-// blocks for the CPU pool (quantize_row_q8_K_ref), bitwise: the quantizers' float operations are written in PTX, which
-// this file's fast-math flags (no denormals, approximate division) do not change - q8_1's divisions approximate
-// (div.approx.f32, q8_1_warp_block's __fdividef in a file without fast math, as ggml's fast-math build divides), Q8_K's
-// IEEE (the CPU's).  A block takes four Q8_K blocks (292
-// bytes each), so its rows go out in 16-byte stores, full PCIe transactions: a block each, written 4 bytes at a time,
-// cost twice as much a byte.
+// The rows' forms: a mapped copy; or their q8_1 blocks for the GPUs' experts (quantize_q8_1_rows), of the rotated input
+// where the experts are Hadamard-folded (hadamard_rotate's), and ggml's Q8_K blocks for the CPU pool
+// (quantize_row_q8_K_ref), bitwise: their float operations are exact_float.cuh's, which this file's fast-math flags (no
+// denormals, approximate division) do not change - q8_1's divisions approximate (div.approx.f32, q8_1_warp_block's
+// __fdividef in a file without fast math, as ggml's fast-math build divides), Q8_K's IEEE (the CPU's).  A block takes
+// four Q8_K blocks (292 bytes each), so its rows go out in 16-byte stores, full PCIe transactions: a block each,
+// written 4 bytes at a time, cost twice as much a byte.
 constexpr int VR_THREADS = 256;   // mmvf_block_size of n_embd a multiple of 512
 using lamina::kQ8_1Bytes;
 using lamina::kQ8KBytes;
-__device__ __forceinline__ float add_rn(float x, float y) {
-    float r;
-    asm("add.rn.f32 %0, %1, %2;" : "=f"(r) : "f"(x), "f"(y));
-    return r;
-}
-__device__ __forceinline__ float mul_rn(float x, float y) {
-    float r;
-    asm("mul.rn.f32 %0, %1, %2;" : "=f"(r) : "f"(x), "f"(y));
-    return r;
-}
-__device__ __forceinline__ float div_rn(float x, float y) {
-    float r;
-    asm("div.rn.f32 %0, %1, %2;" : "=f"(r) : "f"(x), "f"(y));
-    return r;
-}
-__device__ __forceinline__ float div_approx(float x, float y) {   // __fdividef without flushing denormals
-    float r;
-    asm("div.approx.f32 %0, %1, %2;" : "=f"(r) : "f"(x), "f"(y));
-    return r;
-}
 // four superblocks of 256 values a block (their 4 x 292 bytes of Q8_K and 4 x 288 of q8_1 are whole 16-byte stores;
 // a warp a q8_1 block of each): block b's q8_1 blocks to xq1 (and xq1_out), its Q8_K blocks to xk_out, its floats to
 // x_out, each when given
 constexpr int kGroup = 4;
-__device__ __forceinline__ void quantize_rows(const VerifyRouterArgs& a, int b) {
+// A warp's 32 values as a q8_1 block at `q1` (q8_1_warp_block): d = amax / 127 (a block of NaN alone: NaN, fmaxf's), q
+// = round(x / d), both divisions approximate, a NaN's code 0 (the conversion's); the sum d times the codes'.  `ax`: the
+// lane's |x| ordered as an integer, a NaN 0, dropped from the maximum as fmaxf (q8_1) and `ax > amax` (Q8_K) drop it;
+// returns the block's largest.
+__device__ __forceinline__ unsigned q8_1_block(float x, int lane, uint8_t* q1, unsigned& ax) {
+    const unsigned bits = __float_as_uint(x) & 0x7fffffffu;
+    const bool nan = bits > 0x7f800000u;
+    ax = nan ? 0u : bits;
+    const unsigned amax = __reduce_max_sync(0xffffffffu, ax);
+    const float famax = __all_sync(0xffffffffu, nan) ? __uint_as_float(0x7fffffffu) : __uint_as_float(amax);
+    const float d = half_range(div_approx(famax, 127.0f));   // #606: q8_1_finite.hpp
+    float q = 0.0f;
+    if (amax != 0u && !nan) {   // roundf: half away from zero
+        const float v = div_approx(x, d), r = truncf(v);
+        q = fminf(fmaxf(fabsf(v - r) >= 0.5f ? r + copysignf(1.0f, v) : r, -127.0f), 127.0f);
+    }
+    const half2 ds = q8_1_warp_ds(d, (int) q);
+    q1[4 + lane] = (uint8_t) (int8_t) q;
+    if (lane == 0) *reinterpret_cast<half2*>(q1) = ds;
+    return amax;
+}
+// The q8_1 blocks of the block's `ns` superblocks from `at` on, their values rotated first (hadamard.hpp): a warp the
+// rotation's 128 values, a q8_1 block a register
+__device__ __forceinline__ void rotated_q8_1_blocks(const VerifyRouterArgs& a, float scale, const float* xr, int at,
+                                                    int ns, uint8_t* q1) {
+    constexpr int kRegs = cpu::kHadamardBlock / 32;
+    static_assert(VR_THREADS / 32 * cpu::kHadamardBlock == kGroup * 256, "a warp a rotated block of the group");
+    const int t = (int) threadIdx.x, lane = t & 31, warp = t >> 5, from = warp * cpu::kHadamardBlock + lane;
+    if (from >= ns * 256) return;
+    float v[kRegs];
+#pragma unroll
+    for (int j = 0; j < kRegs; ++j) {
+        const float x = xr[from + j * 32];
+        v[j] = a.signs != nullptr ? mul_rn(x, a.signs[at + from + j * 32]) : x;
+    }
+    fwht128_warp(v, lane, scale);
+#pragma unroll
+    for (int j = 0; j < kRegs; ++j) {
+        unsigned ax;
+        (void) q8_1_block(v[j], lane, q1 + (warp * kRegs + j) * kQ8_1Bytes, ax);
+    }
+}
+__device__ __forceinline__ void quantize_rows(const VerifyRouterArgs& a, float scale, int b) {
     __shared__ uint4 s_q1[kGroup * 8 * kQ8_1Bytes / 16];
     __shared__ uint4 s_qk[(kGroup * kQ8KBytes + 15) / 16];
     __shared__ unsigned s_amax[kGroup][8];
@@ -140,38 +165,27 @@ __device__ __forceinline__ void quantize_rows(const VerifyRouterArgs& a, int b) 
     const int t = (int) threadIdx.x, lane = t & 31, warp = t >> 5, per = a.n_embd / 256;
     const int groups = (per + kGroup - 1) / kGroup, tok = b / groups, sb0 = (b % groups) * kGroup;
     const int ns = min(kGroup, per - sb0);
-    const float* xr = (a.x_rows != nullptr ? a.x_rows : a.x) + (size_t) tok * a.n_embd + (size_t) sb0 * 256;
+    const float* xr = a.x + (size_t) tok * a.n_embd + (size_t) sb0 * 256;
+    uint8_t* const q1 = reinterpret_cast<uint8_t*>(s_q1);
     float x[kGroup];
+    if (a.rotate) {
+        rotated_q8_1_blocks(a, scale, xr, sb0 * 256, ns, q1);
+    } else {
 #pragma unroll
-    for (int j = 0; j < kGroup; ++j) x[j] = j < ns ? xr[j * 256 + t] : 0.0f;
+        for (int j = 0; j < kGroup; ++j) x[j] = j < ns ? xr[j * 256 + t] : 0.0f;
 #pragma unroll
-    for (int j = 0; j < kGroup; ++j) {
-        if (j >= ns) break;
-        // |x|, ordered as an integer: a NaN 0, dropped from the maximum as fmaxf (q8_1) and `ax > amax` (Q8_K) drop it
-        const unsigned bits = __float_as_uint(x[j]) & 0x7fffffffu;
-        const bool nan = bits > 0x7f800000u;
-        const unsigned ax = nan ? 0u : bits;
-        // q8_1 (q8_1_warp_block): d = amax / 127 (a block of NaN alone: NaN, fmaxf's), q = round(x / d), both
-        // divisions approximate, a NaN's code 0 (the conversion's); the sum d times the codes'
-        const unsigned amax = __reduce_max_sync(0xffffffffu, ax);
-        const float famax = __all_sync(0xffffffffu, nan) ? __uint_as_float(0x7fffffffu) : __uint_as_float(amax);
-        const float d = half_range(div_approx(famax, 127.0f));   // #606: q8_1_finite.hpp
-        float q = 0.0f;
-        if (amax != 0u && !nan) {   // roundf: half away from zero
-            const float v = div_approx(x[j], d), r = truncf(v);
-            q = fminf(fmaxf(fabsf(v - r) >= 0.5f ? r + copysignf(1.0f, v) : r, -127.0f), 127.0f);
-        }
-        const half2 ds = q8_1_warp_ds(d, (int) q);
-        uint8_t* q1 = reinterpret_cast<uint8_t*>(s_q1) + (j * 8 + warp) * kQ8_1Bytes;
-        q1[4 + lane] = (uint8_t) (int8_t) q;
-        if (lane == 0) *reinterpret_cast<half2*>(q1) = ds;
-        if (a.xk_out == nullptr) continue;
-        // Q8_K: the superblock's first value of the largest magnitude, from each warp's
-        const int first = __reduce_min_sync(0xffffffffu, ax == amax ? lane : 32);
-        const float wmax = __shfl_sync(0xffffffffu, x[j], first & 31);
-        if (lane == 0) {
-            s_amax[j][warp] = amax;
-            s_max[j][warp] = wmax;
+        for (int j = 0; j < kGroup; ++j) {
+            if (j >= ns) break;
+            unsigned ax;
+            const unsigned amax = q8_1_block(x[j], lane, q1 + (j * 8 + warp) * kQ8_1Bytes, ax);
+            if (a.xk_out == nullptr) continue;
+            // Q8_K: the superblock's first value of the largest magnitude, from each warp's
+            const int first = __reduce_min_sync(0xffffffffu, ax == amax ? lane : 32);
+            const float wmax = __shfl_sync(0xffffffffu, x[j], first & 31);
+            if (lane == 0) {
+                s_amax[j][warp] = amax;
+                s_max[j][warp] = wmax;
+            }
         }
     }
     __syncthreads();
@@ -218,14 +232,14 @@ __device__ __forceinline__ void quantize_rows(const VerifyRouterArgs& a, int b) 
             reinterpret_cast<const float4*>(xr)[t];
 }
 template <int NE, int K, int TT>
-__global__ void __launch_bounds__(VR_THREADS) verify_router_kernel(VerifyRouterArgs a, int n_copy) {
+__global__ void __launch_bounds__(VR_THREADS) verify_router_kernel(VerifyRouterArgs a, int n_copy, float scale) {
     static_assert(TT * K <= kHitPlanMax && VR_THREADS >= kHitPlanMax, "hit_plan_block: a thread an entry");
     static_assert(TT <= VR_THREADS / 32, "the last block's warps route a token each");
     __shared__ bool s_last;
     const int t = (int) threadIdx.x, lane = t & 31, warp = t >> 5, b = (int) blockIdx.x;
     if (b < n_copy) {
         if (a.xq1 != nullptr) {
-            quantize_rows(a, b);
+            quantize_rows(a, scale, b);
         } else {
             for (int i = b * VR_THREADS + t; i < TT * a.n_embd / 4; i += n_copy * VR_THREADS)
                 reinterpret_cast<float4*>(a.x_out)[i] = reinterpret_cast<const float4*>(a.x)[i];
@@ -311,10 +325,11 @@ void verify_router(const VerifyRouterArgs& a, void* stream) {
                kMmvqMaxCols, kRouteExperts, kRoutePicks, kRoutePrunedExperts, kRoutePicks, kRouteA3BPicks);
     if ((a.xk_out != nullptr &&
          (a.xq1 == nullptr || a.xk_stride < (a.n_embd / 256 * kQ8KBytes + 15) / 16 * 16 || a.xk_stride % 16)) ||
-        (a.xq1_out != nullptr && a.xq1 == nullptr) || (a.x_out != nullptr && a.x_rows != nullptr))
+        (a.xq1_out != nullptr && a.xq1 == nullptr) ||
+        (a.rotate && (a.xq1 == nullptr || a.x_out != nullptr || a.xk_out != nullptr)))
         throw std::invalid_argument("verify_router: the Q8_K and mapped q8_1 rows come with the q8_1 rows, the Q8_K "
-                                    "rows a multiple of 16 bytes apart and at least a row's; no mapped copy of x "
-                                    "beside rotated rows");
+                                    "rows a multiple of 16 bytes apart and at least a row's; a rotated input goes "
+                                    "into the q8_1 rows alone");
     // x moves as float2 (as float4 into x_out), the router's weights as pairs, the copies and rows as 16 bytes; the
     // hit plan takes n_tok * k entries (hit_plan_block, verify_hit_plan's bound)
     const auto at = [](const void* p, uintptr_t align) { return reinterpret_cast<uintptr_t>(p) % align == 0; };
@@ -330,7 +345,8 @@ void verify_router(const VerifyRouterArgs& a, void* stream) {
     with_routing(a.n_expert, a.k, [&](auto ne, auto k) {
         with_count<1, kMmvqMaxCols>(a.n_tok, [&](auto tt) {
             constexpr int NE = decltype(ne)::value, K = decltype(k)::value, TT = tt;
-            verify_router_kernel<NE, K, TT><<<unsigned(n_copy + NE), VR_THREADS, 0, st>>>(a, n_copy);
+            verify_router_kernel<NE, K, TT>
+                <<<unsigned(n_copy + NE), VR_THREADS, 0, st>>>(a, n_copy, cpu::hadamard_scale());
         });
     });
     const auto error = cudaGetLastError();

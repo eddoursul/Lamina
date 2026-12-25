@@ -1116,7 +1116,7 @@ if(LAMINA_ENABLE_CUDA)
   # the prompt experts' q8_1 inputs in one kernel each, byte for byte the pairs they replace (--bench: both forms)
   add_executable(mmq_quant_parity tests/prefill/mmq_quant_parity.cu tests/prefill/relu2_rows_fm.cu)
   set_source_files_properties(tests/prefill/relu2_rows_fm.cu PROPERTIES COMPILE_OPTIONS "--use_fast_math")
-  target_include_directories(mmq_quant_parity PRIVATE ${_lamina_gg}/include)
+  target_include_directories(mmq_quant_parity PRIVATE ${_lamina_gg}/include src/kernels/cuda)
   target_link_libraries(mmq_quant_parity PRIVATE lamina_prefill lamina_mmq CUDA::cudart_static)
   add_test(NAME mmq_quant_parity COMMAND mmq_quant_parity)
   # the prompt experts' gate/up product read in place (the pointer-table MMQ) byte for byte the gathered one

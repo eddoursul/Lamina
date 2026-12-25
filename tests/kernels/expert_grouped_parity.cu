@@ -10,6 +10,7 @@
 // --bench times native_expert_grouped inside CUDA graphs (a kernel launched outside one pays WDDM's ~30-40 us), each
 // call after an L2 flush, on the model files' format pairs, with routings shaped like the verify windows' (tokens share
 // about a quarter of their experts).
+#include "hadamard_rows.cuh"
 #include "iq_dot.cuh"
 #include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/iq_kernels.hpp"
@@ -366,7 +367,7 @@ void grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, con
     // clang-format on
     const long long nh = (long long) cap_entries * L.n_ff;
     swiglu_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, nh);
-    if (L.had_block > 0) hadamard_rows(h, h, cap_entries, L.n_ff, L.d_signs, s);
+    if (L.had_block > 0) hadamard_rows(h, cap_entries, L.n_ff, L.d_signs, s);
     quantize_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(h, hq, nh);
     const dim3 gd((unsigned) ((L.n_embd + 7) / 8), (unsigned) cap_groups);
     switch (L.d_type) {

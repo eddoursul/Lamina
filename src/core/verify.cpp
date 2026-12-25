@@ -184,7 +184,7 @@ void Verifier::WindowProfile::add(int T, const ModelGeometry& g, int n_tiers) {
         ns_[(size_t) kind * kStamps + kAtStart] += (double) (st[kAtStart] - before);
         for (int i = 1; i < kLayerStamps; ++i) ns_[(size_t) kind * kStamps + i] += (double) (st[i] - st[i - 1]);
         // the shared expert's branch and the GPU tiers' rows', from the doorbell (they fork there) to their ends; a
-        // branch that ended before the doorbell (a Q8_0 shared expert beside a rotation and a router) counts as none
+        // branch that ended before the doorbell counts as none
         const auto after_ring = [&](unsigned long long end) {
             return end > st[kAtRouter] ? (double) (end - st[kAtRouter]) : 0.0;
         };
@@ -536,7 +536,6 @@ void Verifier::carve(Bump& b) {
     const bool rotated = had.any();
     hit_scratch_ = b.take<uint8_t>(lamina::kernels::native_expert_scratch_bytes((int64_t) (T * d.K), g.n_ff, rotated));
     if (rotated) {
-        xr_ = b.take<float>(T * d.N);
         had_sx_ = had.signs_of((int) d.N) != nullptr ? b.take<float>((uint64_t) d.N) : nullptr;
         had_sh_ = had.signs_of((int) g.n_ff) != nullptr ? b.take<float>((uint64_t) g.n_ff) : nullptr;
     }
@@ -988,10 +987,8 @@ bool Verifier::WindowRecorder::router(const FlashLayer& L, int grp, float* xm) {
     ra.ids = ver.ids_ + tb * K;
     ra.weights = ver.w_ + tb * K;
     ra.x_out = ver.xk_layer_[(size_t) l] || ver.x1_layer_[(size_t) l] ? nullptr : ver.io_.x.d + tb * N;
-    if (ver.x1_layer_[(size_t) l]) {   // the rows the experts take, from the rotated input
-        hadamard_rows(xm, ver.xr_ + tb * N, n, N, ver.had_sx_, cs);
-        ra.x_rows = ver.xr_ + tb * N;
-    }
+    ra.rotate = ver.x1_layer_[(size_t) l] != 0;   // the rows Hadamard-folded experts take
+    ra.signs = ver.had_sx_;
     ra.ids_out = ver.io_.ids.d + tb * K;
     ra.w_out = ver.io_.w.d + tb * K;
     ra.seq = ver.io_.seq.d;

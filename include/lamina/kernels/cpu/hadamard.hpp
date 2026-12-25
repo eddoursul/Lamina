@@ -8,6 +8,7 @@
 // path it gives plausible garbage, so core::PackImage refuses a file whose rotation this engine cannot apply.
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include <vector>
@@ -16,6 +17,8 @@ namespace lamina::kernels::cpu {
 
 /// The block the rotation runs over: the one the format's files use, the kernels' registers and warps are cut for
 inline constexpr int kHadamardBlock = 128;
+/// H_b's entries' magnitude at that block, as hadamard_rotate computes it
+inline float hadamard_scale() { return 1.0f / std::sqrt((float) kHadamardBlock); }
 
 struct HadamardSpec {
     int block = 0;                             ///< 0: no Hadamard-folded experts

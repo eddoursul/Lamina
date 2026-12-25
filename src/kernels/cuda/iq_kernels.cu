@@ -279,28 +279,24 @@ __global__ void __launch_bounds__(kHadRows * 32) h_rotate_q8_1_kernel(const floa
     for (int j = 0; j < 4; ++j) q8_1_warp_block(v[j], [&] { return &y[j]; }, lane, lane == 0);
 }
 
-// hadamard_rows: a warp a row's 128 values
-template <typename T> __device__ __forceinline__ float had_ld(const T* p) { return *p; }
-template <> __device__ __forceinline__ float had_ld<__half>(const __half* p) { return __half2float(*p); }
-template <typename T> __device__ __forceinline__ void had_st(T* p, float v) { *p = v; }
-template <> __device__ __forceinline__ void had_st<__half>(__half* p, float v) { *p = __float2half(v); }
-template <typename T>
-__global__ void __launch_bounds__(kHadRows * 32) hadamard_rows_kernel(const T* x, T* y, const float* __restrict__ signs,
-                                                                      float scale, int64_t rows, int64_t width) {
+// hadamard_rows_f16: a warp a row's 128 values
+__global__ void __launch_bounds__(kHadRows * 32) hadamard_rows_kernel(__half* __restrict__ x,
+                                                                      const float* __restrict__ signs, float scale,
+                                                                      int64_t rows, int64_t width) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int64_t i = (int64_t) blockIdx.x * kHadRows + warp, parts = width / cpu::kHadamardBlock, row = i / parts;
     if (row >= rows) return;
     const int b = (int) (i % parts);
-    const int64_t r0 = row * width + b * cpu::kHadamardBlock;
+    __half* const r = x + row * width + b * cpu::kHadamardBlock + lane;
     float v[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const int at = j * 32 + lane;
-        v[j] = signs != nullptr ? had_ld<T>(x + r0 + at) * signs[b * cpu::kHadamardBlock + at] : had_ld<T>(x + r0 + at);
+        const float f = __half2float(r[j * 32]);
+        v[j] = signs != nullptr ? f * signs[b * cpu::kHadamardBlock + j * 32 + lane] : f;
     }
     fwht128_warp(v, lane, scale);
 #pragma unroll
-    for (int j = 0; j < 4; ++j) had_st<T>(y + r0 + j * 32 + lane, v[j]);
+    for (int j = 0; j < 4; ++j) r[j * 32] = __float2half(v[j]);
 }
 
 bool il_fits(const NativeExpertLayout& L) {
@@ -886,29 +882,13 @@ size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff, bool rotated) {
                                                                                      // in floats, after it
 }
 
-namespace {
-// a width the rotation's kernels take: whole blocks
-void check_hadamard_width(const char* fn, int64_t width) {
-    if (width <= 0 || width % cpu::kHadamardBlock != 0)
-        refuse("%s: a width of %lld, not whole blocks of %d", fn, (long long) width, cpu::kHadamardBlock);
-}
-}   // namespace
-
-void hadamard_rows(const float* x, float* y, int64_t rows, int64_t width, const float* signs, void* stream) {
-    if (rows <= 0) return;
-    check_hadamard_width("hadamard_rows", width);
-    const unsigned blocks = (unsigned) ((rows * (width / cpu::kHadamardBlock) + (kHadRows - 1)) / kHadRows);
-    hadamard_rows_kernel<float><<<blocks, kHadRows * 32, 0, (cudaStream_t) stream>>>(
-        x, y, signs, 1.0f / std::sqrt((float) cpu::kHadamardBlock), rows, width);
-    check("hadamard_rows");
-}
-
 void hadamard_rows_f16(uint16_t* x, int64_t rows, int64_t width, const float* signs, void* stream) {
     if (rows <= 0) return;
-    check_hadamard_width("hadamard_rows_f16", width);
+    if (width <= 0 || width % cpu::kHadamardBlock != 0)
+        refuse("hadamard_rows_f16: a width of %lld, not whole blocks of %d", (long long) width, cpu::kHadamardBlock);
     const unsigned blocks = (unsigned) ((rows * (width / cpu::kHadamardBlock) + (kHadRows - 1)) / kHadRows);
-    hadamard_rows_kernel<__half><<<blocks, kHadRows * 32, 0, (cudaStream_t) stream>>>(
-        (const __half*) x, (__half*) x, signs, 1.0f / std::sqrt((float) cpu::kHadamardBlock), rows, width);
+    hadamard_rows_kernel<<<blocks, kHadRows * 32, 0, (cudaStream_t) stream>>>((__half*) x, signs, cpu::hadamard_scale(),
+                                                                              rows, width);
     check("hadamard_rows_f16");
 }
 
@@ -993,8 +973,7 @@ struct Grouped {
         // clang-format on
         check("native_expert_grouped/gu");
         h_rotate_q8_1_kernel<<<(unsigned) (((size_t) cap_entries * parts + (kHadRows - 1)) / kHadRows), kHadRows * 32,
-                               0, s>>>(hf, hq, L.d_signs, 1.0f / std::sqrt((float) cpu::kHadamardBlock), grp_start,
-                                       n_groups, (int) L.n_ff);
+                               0, s>>>(hf, hq, L.d_signs, cpu::hadamard_scale(), grp_start, n_groups, (int) L.n_ff);
         check("native_expert_grouped/rotate");
         // clang-format off
 #define LAMINA_DOWN_H(T) case T: downs<T, kHadDownG, kHadDownCalls, 1, 4>(); break;

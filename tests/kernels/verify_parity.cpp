@@ -9,6 +9,7 @@
 #include "lamina/core/geometry.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/bf16_gemv.hpp"
+#include "lamina/kernels/cpu/hadamard.hpp"
 #include "lamina/kernels/cpu/native_expert.hpp"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/fused_gr.hpp"
@@ -541,8 +542,8 @@ int test_verify_router(std::mt19937& rng, cudaStream_t s, int N = 2560, int NE =
 }
 
 // ---- the router kernel's forms of its input: the q8_1 rows  vs  quantize_q8_1_rows, the Q8_K rows  vs  ggml's
-// quantize_row_q8_K (the CPU pool's native_quant_act), the floats  vs  the input; rows of N, a routing of NE experts, K
-// a token, experts FF wide
+// quantize_row_q8_K (the CPU pool's native_quant_act), the floats  vs  the input, the q8_1 rows of a rotated input  vs
+// those of hadamard_rotate's; rows of N, a routing of NE experts, K a token, experts FF wide
 int test_router_rows(std::mt19937& rng, cudaStream_t s, int N = 2560, int NE = 512, int K = 10, int FF = 640) {
     const size_t row1 = N / 32 * 36, stride = ((size_t) N / 256 * 292 + 15) / 16 * 16;   // 2,928 at 2560
     lamina::kernels::cpu::NativeFmt f;
@@ -566,6 +567,10 @@ int test_router_rows(std::mt19937& rng, cudaStream_t s, int N = 2560, int NE = 5
     unsigned* d_counter = dev<unsigned>(1);
     check(cudaMemset(d_counter, 0, 4), "memset");
     uint8_t *d_q1 = dev<uint8_t>(8 * row1), *d_ref = dev<uint8_t>(8 * row1);
+    std::vector<float> signs((size_t) N);   // the rotation's
+    for (auto& v : signs) v = rng() % 2 ? 1.0f : -1.0f;
+    float* d_signs = dev<float>(signs.size());
+    up(d_signs, signs);
     uint8_t *h_q1 = nullptr, *m_q1 = nullptr, *h_xk = nullptr, *m_xk = nullptr;
     float *h_x = nullptr, *m_x = nullptr;
     uint32_t *h_seq = nullptr, *m_seq = nullptr;
@@ -661,6 +666,24 @@ int test_router_rows(std::mt19937& rng, cudaStream_t s, int N = 2560, int NE = 5
                 std::fprintf(stderr, "router_rows: n_tok %d: the float copy differs\n", n_tok);
                 ++b;
             }
+            const float* const sign = rep % 2 == 0 ? signs.data() : nullptr;   // (none: identity)
+            a.rotate = true;
+            a.signs = sign != nullptr ? d_signs : nullptr;
+            a.xk_out = nullptr;
+            a.x_out = nullptr;
+            lamina::kernels::verify_router(a, s);
+            check(cudaStreamSynchronize(s), "router rows, rotated");
+            const std::vector<uint8_t> rotated = down(d_q1, ref.size());
+            for (int t = 0; t < n_tok; ++t)
+                lamina::kernels::cpu::hadamard_rotate(x.data() + (size_t) t * N, N,
+                                                      lamina::kernels::cpu::kHadamardBlock, sign);
+            up(d_x, x);
+            lamina::kernels::quantize_q8_1_rows(d_x, n_tok, N, d_ref, s);
+            check(cudaStreamSynchronize(s), "router rows, rotated");
+            if (rotated != down(d_ref, ref.size()) || std::memcmp(h_q1, rotated.data(), rotated.size()) != 0) {
+                std::fprintf(stderr, "router_rows: n_tok %d rep %d: the rotated q8_1 rows differ\n", n_tok, rep);
+                ++b;
+            }
             bad += b;
         }
     }
@@ -709,12 +732,12 @@ int test_router_rows(std::mt19937& rng, cudaStream_t s, int N = 2560, int NE = 5
     }
     for (void* q : {(void*) h_q1, (void*) h_xk, (void*) h_x, (void*) h_seq}) cudaFreeHost(q);
     for (void* q : {(void*) d_w, (void*) d_x, (void*) d_logits, (void*) d_wts, (void*) d_ids, (void*) d_counter,
-                    (void*) d_q1, (void*) d_ref})
+                    (void*) d_q1, (void*) d_ref, (void*) d_signs})
         cudaFree(q);
     std::printf("router_rows (rows of %d): %s\n", N,
                 bad ? "MISMATCH"
-                    : "the q8_1 rows bitwise quantize_q8_1_rows', the Q8_K rows ggml's, the float "
-                      "copy the input (1-8 tokens, denormals, zero blocks, tied maxima, NaN; scales "
+                    : "the q8_1 rows bitwise quantize_q8_1_rows', a rotated input's too, the Q8_K rows ggml's, the "
+                      "float copy the input (1-8 tokens, denormals, zero blocks, tied maxima, NaN; scales "
                       "and sums past 65504 held finite; a sweep of 409,600 blocks)");
     return bad;
 }

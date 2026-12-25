@@ -47,18 +47,19 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
 // copies) once every token's logits are in; then the sequence number; then the plan.  The routings (n_expert, k):
 // Flash-Next's 512 / 10, its pruned files' 256 / 10, Qwen4-35B-A3B's 256 / 8.
 struct VerifyRouterArgs {
-    const float* x = nullptr;        // (n_tok, n_embd)
-    const uint16_t* w = nullptr;     // the router: bf16 (n_expert, n_embd)
-    float* logits = nullptr;         // (n_tok, n_expert) scratch
-    int32_t* ids = nullptr;          // (n_tok, k)
-    float* weights = nullptr;        // (n_tok, k)
-    float* x_out = nullptr;          // mapped copy of x, or null (not with x_rows)
-    uint8_t* xq1 = nullptr;          // x as q8_1 rows (n_embd / 32 blocks each), or null
-    const float* x_rows = nullptr;   // what the rows quantize when not x (a rotated copy), or null
-    uint8_t* xq1_out = nullptr;      // mapped copy of them, or null (needs xq1)
-    uint8_t* xk_out = nullptr;       // mapped: x as Q8_K rows, `xk_stride` bytes apart (a multiple
-    int xk_stride = 0;               // of 16), or null (needs xq1)
-    int32_t* ids_out = nullptr;      // mapped copies of ids and weights, or null
+    const float* x = nullptr;       // (n_tok, n_embd)
+    const uint16_t* w = nullptr;    // the router: bf16 (n_expert, n_embd)
+    float* logits = nullptr;        // (n_tok, n_expert) scratch
+    int32_t* ids = nullptr;         // (n_tok, k)
+    float* weights = nullptr;       // (n_tok, k)
+    float* x_out = nullptr;         // mapped copy of x, or null
+    uint8_t* xq1 = nullptr;         // x as q8_1 rows (n_embd / 32 blocks each), or null
+    bool rotate = false;            // the q8_1 rows of x rotated (cpu/hadamard.hpp), no other copy of x
+    const float* signs = nullptr;   // the rotation's sign vector (n_embd), or null: identity
+    uint8_t* xq1_out = nullptr;     // mapped copy of them, or null (needs xq1)
+    uint8_t* xk_out = nullptr;      // mapped: x as Q8_K rows, `xk_stride` bytes apart (a multiple
+    int xk_stride = 0;              // of 16), or null (needs xq1)
+    int32_t* ids_out = nullptr;     // mapped copies of ids and weights, or null
     float* w_out = nullptr;
     uint32_t* seq = nullptr;        // mapped: set to `ring` once those copies are visible
     uint32_t ring = 0;              // (doorbell_publish's increment: the rings so far, fixed at capture)

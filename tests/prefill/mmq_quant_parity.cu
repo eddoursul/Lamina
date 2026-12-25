@@ -14,6 +14,7 @@
 // And the engine's own q8_1 rows (quantize_q8_1_rows, the GPU experts' activations) against ggml's
 // quantize_row_q8_1_cuda, built as llama.cpp builds it (fast math): the same blocks byte for byte, but a sum ggml
 // rounds to inf, which the engine keeps finite.
+#include "../kernels/hadamard_rows.cuh"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/prefill/kernels.hpp"
@@ -316,7 +317,7 @@ void rotated_case(int64_t T, std::mt19937& rng, cudaStream_t s) {
     ck(cudaMemset(qa.p, 0xA5, qb), "fill");
     ck(cudaMemset(qf.p, 0xA5, qb), "fill");
     lamina::prefill::gather_rows16_f32(xd.as<uint16_t>(), sd.as<int32_t>(), f32.as<float>(), rows, N, s);
-    lamina::kernels::hadamard_rows(f32.as<float>(), f32.as<float>(), rows, N, sx.as<float>(), s);
+    hadamard_rows(f32.as<float>(), rows, N, sx.as<float>(), s);
     mmq::quantize(f32.as<float>(), nullptr, qa.p, (int) GGML_TYPE_IQ3_S, N, N, rows, s);
     mmq::quantize_f16(xd.as<uint16_t>(), sd.as<int32_t>(), qf.p, (int) GGML_TYPE_IQ3_S, N, N, rows, s, sx.as<float>());
     ck(cudaStreamSynchronize(s), "sync");
@@ -340,7 +341,7 @@ void rotated_case(int64_t T, std::mt19937& rng, cudaStream_t s) {
         ck(cudaMemset(ha.p, 0xA5, qh), "fill");
         ck(cudaMemset(hf.p, 0xA5, qh), "fill");
         mmq::swiglu(gd.as<float>(), h.as<float>(), rows, FF, il, s);
-        lamina::kernels::hadamard_rows(h.as<float>(), h.as<float>(), rows, FF, sh.as<float>(), s);
+        hadamard_rows(h.as<float>(), rows, FF, sh.as<float>(), s);
         mmq::quantize(h.as<float>(), nullptr, ha.p, (int) GGML_TYPE_IQ3_S, FF, FF, rows, s);
         mmq::swiglu_quantize(gd.as<float>(), hf.p, (int) GGML_TYPE_IQ3_S, rows, FF, il, s, sh.as<float>());
         ck(cudaStreamSynchronize(s), "sync");

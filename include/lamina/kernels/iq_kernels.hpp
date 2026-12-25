@@ -117,11 +117,9 @@ void native_q8_0_contract_probe(const float* x, int64_t n, void* y, void* stream
 /// Bytes of scratch `native_expert_grouped` needs for `cap_entries` entries: the hidden activations in the larger of
 /// its formats (Q8_0 or Q8_1).
 size_t native_expert_scratch_bytes(int64_t cap_entries, int64_t n_ff, bool rotated = false);
-/// y = H_128 (signs * x), the Hadamard-folded experts' rotation (hadamard.hpp), per 128 values of each of
-/// `rows` rows of `width` floats (a multiple of 128), bitwise hadamard_rotate; x and y
-/// may be the same.  `signs`: `width` floats on this device, or null.
-void hadamard_rows(const float* x, float* y, int64_t rows, int64_t width, const float* signs, void* stream);
-/// The same in place on FP16 rows: FP32 arithmetic, rounded once on the store.
+/// x = H_128 (signs * x), the Hadamard-folded experts' rotation (hadamard.hpp), per 128 values of each of `rows` rows
+/// of `width` FP16 values (a multiple of 128): FP32 arithmetic, rounded once on the store.  `signs`: `width` floats on
+/// this device, or null.  (The verify windows' router and down products rotate what they quantize themselves.)
 void hadamard_rows_f16(uint16_t* x, int64_t rows, int64_t width, const float* signs, void* stream);
 
 /// Grouped experts in the native format: group g's blob at device address grp_ptr[g]; its entries

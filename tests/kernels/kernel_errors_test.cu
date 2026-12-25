@@ -176,7 +176,7 @@ int main() {
              L.act = K::ExpertAct::inkling;
              K::native_expert_grouped(L, nullptr, ids, ids, ids, ids, 1, 1, bytes, 2560 / 32 * 36, bytes, buf, s);
          }},
-        {"hadamard_rows, 100 values", [&] { K::hadamard_rows(buf, buf, 1, 100, nullptr, s); }},
+        {"hadamard_rows_f16, 100 values", [&] { K::hadamard_rows_f16((uint16_t*) buf, 1, 100, nullptr, s); }},
         {"iq_dequant_f16, 100 values",
          [&] { K::iq_dequant_f16(lamina::GgmlType::IQ4_NL, bytes, 100, (uint16_t*) bytes, s); }},
         {"dequant_f16, no such type", [&] { K::dequant_f16(kBadType, bytes, 0, 1, 256, (uint16_t*) bytes, s); }},
@@ -195,10 +195,10 @@ int main() {
              K::fused_gdn_seq(nullptr, buf, buf, buf, 0, buf, buf, nullptr, nullptr, 0.0f, nullptr, 1, 1, 1, false,
                               false, s, 1, tab);
          }},
-        {"verify_router, a mapped copy of x beside rotated rows",
+        {"verify_router, a mapped copy of a rotated x",
          [&] {
              K::VerifyRouterArgs a = router();
-             a.x_rows = buf;
+             a.rotate = true;
              a.x_out = buf;
              a.xq1 = bytes;
              K::verify_router(a, s);

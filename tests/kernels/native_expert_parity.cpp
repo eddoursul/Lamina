@@ -344,7 +344,7 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
         cudaMalloc((void**) &ddst, NT * 4);
         cudaMalloc((void**) &dtok, NT * 4);
         cudaMemcpy(dblob, blob.data(), blob.size(), cudaMemcpyHostToDevice);
-        cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dx, xr.data(), xr.size() * 4, cudaMemcpyHostToDevice);
         const unsigned long long p = (unsigned long long) dblob;
         const int32_t st[2] = {0, NT}, one = 1, idx[NT] = {0, 1, 2};
         cudaMemcpy(dptr, &p, 8, cudaMemcpyHostToDevice);
@@ -361,7 +361,6 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
             return d;
         };
         float* d_signs = f.had_d ? device_signs(f.d_signs, FF) : nullptr;
-        float* gu_signs = f.had_gu ? device_signs(f.gu_signs, H) : nullptr;
         auto run = [&](bool contract, std::vector<float>& out) {
             auto L = contract ? lamina::kernels::native_expert_layout(f.gu_type, f.d_type, H, FF, f.gu_act, f.d_act)
                               : lamina::kernels::native_expert_layout(f.gu_type, f.d_type, H, FF);
@@ -370,7 +369,6 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
                 L.had_block = f.had_block;
                 L.d_signs = d_signs;
             }
-            if (f.had_gu) lamina::kernels::hadamard_rows((const float*) dx, (float*) dx, NT, H, gu_signs, s);
             if (L.gu_act == 15) lamina::kernels::quantize_q8_K((const float*) dx, (uint8_t*) dxq, (int64_t) NT * H, s);
             else lamina::kernels::quantize_q8_1_rows((const float*) dx, NT, H, dxq, s);
             const int64_t xstride = L.gu_act == 15 ? (H / 256) * 292 : (H / 32) * 36;
@@ -379,15 +377,6 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
             cudaMemcpy(out.data(), dout, out.size() * 4, cudaMemcpyDeviceToHost);
         };
         run(false, got_g);
-        if (f.had_gu) {   // run rotated dx in place: the kernel's floats against hadamard_rotate's
-            std::vector<float> dr(x.size());
-            cudaMemcpy(dr.data(), dx, dr.size() * 4, cudaMemcpyDeviceToHost);
-            size_t nrot = 0;
-            for (size_t i = 0; i < dr.size(); ++i) nrot += std::memcmp(&dr[i], &xr[i], 4) != 0;
-            std::printf("          GPU rotation vs the CPU's: %zu of %zu floats differ  %s\n", nrot, dr.size(),
-                        nrot == 0 ? "ok" : "FAIL");
-            failures += nrot != 0;
-        }
         if (exact) {
             run(true, got_gx);
             // the hidden rows (the down projection's input, in the CPU's d_act format) and the outputs, bit for bit
@@ -475,7 +464,6 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
         cudaFree(ddst);
         cudaFree(dtok);
         cudaFree(d_signs);
-        cudaFree(gu_signs);
     }
     const double ec = rel(got_c, ref), eg = rel(got_g, ref), ecg = rel(got_c, got_g);
     const bool ok = ec < 3e-2 && eg < 3e-2 && std::isfinite(ec) && std::isfinite(eg);
