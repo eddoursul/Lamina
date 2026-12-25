@@ -2,12 +2,14 @@
 // build): identity signs (read as +1s of the experts' input widths, a vector for every user of the fold) and explicit
 // ones of those widths build, an explicit set that lacks a width or holds none is refused, and so are widths whose sum
 // wraps past 2^64 and a block size other than 128 (one past int's range too); a fold that lists an MTP block's weights
-// (a layer past the trunk) is the drafter's refusal (mtp_fold_problem).  A one-layer model of two TQP5 experts at
+// (a layer past the trunk) is the drafter's refusal (mtp_fold_problem), and any fold that of the architectures whose
+// path rotates nothing (their file checks).  A one-layer model of two TQP5 experts at
 // Flash-Next's widths, its three expert tensors folded (synthetic GGUFs, CPU only).
 #include "gguf_fixture.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
+#include "lamina/core/model_check.hpp"
 #include "lamina/core/mtp.hpp"
 #include "lamina/core/pack_image.hpp"
 #include "lamina/kernels/cpu/expert.hpp"
@@ -20,6 +22,7 @@
 #include <filesystem>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -174,6 +177,20 @@ int main() {
     expect("a fold of the trunk's alone", fold_problem(rotation("identity", {})), nullptr);
     block.erase(block.begin());   // (prism.hadamard.version: no fold)
     expect("names without a fold", fold_problem(block), nullptr);
+    // the other architectures' file checks, whatever else the file lacks
+    namespace core = lamina::core;
+    const std::vector<std::pair<const char*, std::string (*)(const lamina::GgufModel&)>> unrotated = {
+        {"qwen35moe", [](const lamina::GgufModel& m) { return core::qwen35_file_problem(m); }},
+        {"hy_v4_flash", [](const lamina::GgufModel& m) { return core::hy4_file_problem(m, {}); }},
+        {"inkling2", [](const lamina::GgufModel& m) { return core::inkling2_file_problem(m); }},
+        {"gemma4", [](const lamina::GgufModel& m) { return core::gemma4_file_problem(m); }},
+        {"nemochonk", [](const lamina::GgufModel& m) { return core::nemochonk_file_problem(m); }}};
+    for (const auto& [arch, problem] : unrotated) {
+        std::vector<fixture::Kv> kv = rotation("identity", {});
+        kv.push_back(fixture::str("general.architecture", arch));
+        fixture::write(p, kv, {});
+        expect(arch, problem(lamina::GgufModel::open(p.string())), "Hadamard-folded (prism.hadamard)");
+    }
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     std::printf(bad == 0 ? "pack_hadamard_test: ok\n" : "pack_hadamard_test: %d failed\n", bad);

@@ -129,6 +129,13 @@ std::string dequant_problem(const std::string& name, const TensorInfo& t) {
     return floats_readable(t.type) ? std::string() : name + " is " + t.type_name() + ", which has no dequantizer here";
 }
 
+/// Why a path that rotates no input refuses `m`: its weights stored Hadamard-folded (prism.hadamard: PrismML's files,
+/// Agention's Gyro files), which it would read as plain ones; "" where none is
+std::string fold_problem(const GgufModel& m) {
+    if (m.meta().get("prism.hadamard.version") == nullptr) return {};
+    return "its weights are Hadamard-folded (prism.hadamard), which this architecture's path does not rotate";
+}
+
 // the experts as the run reads them: the pack (every tensor of a form or kernels, the routers and experts, the
 // rotation: PackImage::build, in `pack`), the layout for the CPU pool and the GPUs, each layer's kernels, the count
 // and widths the arena and the kernels take
@@ -337,6 +344,7 @@ std::string flash_file_problem(const std::vector<std::string>& shards, const Fil
 }
 
 std::string qwen35_file_problem(const GgufModel& m, ModelGeometry* g_out, int64_t* top_k_out, size_t* checked) {
+    if (std::string e = fold_problem(m); !e.empty()) return e;
     ModelGeometry g;
     std::string err;
     if (!geometry_from_gguf(m.meta(), g, err)) return err;
@@ -418,6 +426,7 @@ std::string qwen35_file_problem(const GgufModel& m, ModelGeometry* g_out, int64_
 }
 
 std::string hy4_file_problem(const GgufModel& m, const FileCheckOptions& o) {
+    if (std::string e = fold_problem(m); !e.empty()) return e;
     hy4::Geometry g;
     if (std::string e = hy4::read_geometry(m.meta(), g); !e.empty()) return e;
     if (std::string e = hy4::check_layout(m, g); !e.empty()) return e;
@@ -525,6 +534,7 @@ std::string card_matrix_problem(const std::string& name, const TensorInfo& t) {
 }   // namespace
 
 std::string gemma4_file_problem(const GgufModel& m) {
+    if (std::string e = fold_problem(m); !e.empty()) return e;
     gemma4::Geometry g;
     if (std::string e = gemma4::read_geometry(m.meta(), g); !e.empty()) return e;
     if (std::string e = gemma4::check_layout(m, g); !e.empty()) return e;
@@ -607,6 +617,7 @@ std::string gemma4_drafter_problem(const GgufModel& d, const gemma4::Geometry& g
 }
 
 std::string inkling2_file_problem(const GgufModel& m, const FileCheckOptions& o) {
+    if (std::string e = fold_problem(m); !e.empty()) return e;
     inkling2::Geometry g;
     if (std::string e = inkling2::read_geometry(m.meta(), g); !e.empty()) return e;
     if (std::string e = inkling2::check_layout(m, g); !e.empty()) return e;
@@ -825,6 +836,7 @@ std::string nemochonk_blocks_problem(const GgufModel& m, const nemochonk::Geomet
 }   // namespace
 
 std::string nemochonk_file_problem(const GgufModel& m) {
+    if (std::string e = fold_problem(m); !e.empty()) return e;
     nemochonk::Geometry g;
     if (std::string e = nemochonk::read_geometry(m.meta(), g); !e.empty()) return e;
     if (std::string e = nemochonk::check_layout(m, g); !e.empty()) return e;
