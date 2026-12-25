@@ -2,6 +2,7 @@
 // tiers' copies paced around the windows, and a tier's sleep under its threshold.
 #include "drive.hpp"
 
+#include "lamina/core/adaptive_policy.hpp"
 #include "lamina/core/tier_gpu.hpp"
 
 #include <algorithm>
@@ -22,6 +23,21 @@ using Clock = Drive::Clock;
 // (IQ3_S) sooner a token, at 3.8% and 5.0% fewer joules; 160 us 3.2% (UD); under Linux fixed text 2.8% / 2.1% at
 // 200 us; 20-60 us were slower, pieces between windows too.
 constexpr double kLinkReserveUs = 200;
+
+/// A running average's next value (its first: the value)
+void average(double& avg, double value) {
+    constexpr double kNew = 0.2;
+    avg = avg > 0 ? (1.0 - kNew) * avg + kNew * value : value;
+}
+
+/// The pool's part in the copies' time (LAMINA_COPY_POOL_PART, for comparisons: 0, the gap alone)
+double pool_part() {
+    static const double part = [] {
+        const char* v = std::getenv("LAMINA_COPY_POOL_PART");
+        return v != nullptr ? std::max(0.0, std::atof(v)) : lamina::core::kPoolPart;
+    }();
+    return part;
+}
 
 /// The first tier's copy rate in bytes per ms (a first guess until measured).
 double tier1_rate(const Drive* t) {
@@ -160,12 +176,8 @@ bool pump_gap(Drive* t, std::string& err, bool all) {
         lamina::core::AdaptiveTier* p = t->paced[i];
         Clock::time_point& end = t->copies_end[i];
         const Clock::time_point start = std::max(Clock::now(), end);
-        // 1.3 of the gap: the moves may reach into the next window's first pool, as many as the gap's own length is
-        // worth (at 1.0 the GDN commit's state-only replay, 0.37 ms shorter, cost UD-Q4_K_XL edit text 4.5% in moves
-        // left out)
-        constexpr double kGapScale = 1.3;
-        const double left =
-            kGapScale * t->gap_ms - std::chrono::duration<double, std::milli>(start - t->tail_at).count();
+        const double left = lamina::core::copies_ms(t->gap_ms, t->pool_ms, pool_part()) -
+                            std::chrono::duration<double, std::milli>(start - t->tail_at).count();
         const double rate = p->copy_rate();
         const bool paced = !all && rate > 0 && t->gap_ms > 0;
         if (paced && left <= 0) continue;
@@ -189,6 +201,8 @@ void drive_tail(void* user) {
     Drive* t = (Drive*) user;
     t->tail_at = Clock::now();
     for (Clock::time_point& e : t->copies_end) e = t->tail_at;
+    average(t->pool_ms, t->cpu_ms - t->tail_cpu_ms);
+    t->tail_cpu_ms = t->cpu_ms;
     t->gap_open = true;
     if (t->d.failed) return;
     if (t->adapt_next) {
@@ -207,12 +221,12 @@ void drive_pool_multi(void* user, const float* x_f, const int32_t* ids, const fl
     const size_t at = (size_t) (t->win_t * t->n_layers + std::min(layer, t->n_layers - 1));
     if (t->rows_at != Clock::time_point{}) {   // the last CPU rows to this ring
         const double us = std::chrono::duration<double, std::micro>(a - t->rows_at).count();
-        t->ring_us[at] = t->ring_us[at] > 0 ? 0.8 * t->ring_us[at] + 0.2 * us : us;
+        average(t->ring_us[at], us);
     }
     if (t->gap_open) {   // the first pool after a window: the RAM's idle time between them
         t->gap_open = false;
         const double gap = std::chrono::duration<double, std::milli>(a - t->tail_at).count();
-        if (gap < 20.0) t->gap_ms = t->gap_ms > 0 ? 0.8 * t->gap_ms + 0.2 * gap : gap;
+        if (gap < 20.0) average(t->gap_ms, gap);
     }
     lamina::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out);
     t->rows_at = Clock::now();

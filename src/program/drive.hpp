@@ -49,10 +49,12 @@ struct Drive {
     /// The GPU tiers' adaptive tiers, paced: their copies go between windows, where the RAM is idle (the head, the
     /// commit, the drafts); through the layers they slowed the CPU pool's RAM reads, and on the 5070 Ti's one copy
     /// engine they held up the prefetch copies.  An update is ranked at a window's tail, and each tier's copies go out
-    /// as far as they end before the next window's first pool (`gap_ms`, a running average of that gap, at that tier's
-    /// measured copy rate), the rest at the last tail before the next update.
+    /// as far as they end within core::copies_ms at that tier's measured copy rate, the rest at the last tail before
+    /// the next update.
     std::vector<lamina::core::AdaptiveTier*> paced;
-    double gap_ms = 0;
+    double gap_ms = 0;                           // a tail to the next window's first pool, a running average
+    double pool_ms = 0;                          // the pool's time in a window, a running average
+    double tail_cpu_ms = 0;                      // cpu_ms at the last tail
     Clock::time_point tail_at{};                 // the last window's CPU rows done
     std::vector<Clock::time_point> copies_end;   // per paced tier: the gap's queued copies end
     bool gap_open = false;                       // no pool since the tail

@@ -32,4 +32,13 @@ inline constexpr float lower_share(bool first_card, bool gpus_hold_all) noexcept
     return !first_card && gpus_hold_all ? 0.5f : 0.25f;
 }
 
+/// How long a tier's copies may take from a window's last pool on, in ms: `gap_ms`, until the next window's first pool,
+/// and a little more, plus `pool_part` of the pool's time in a window, `pool_ms`.  A copy beside the pool slows its
+/// reads of the RAM, but its expert leaves the pool in the windows after, so the copies take more time the longer the
+/// pool works.  By the gap alone, work made faster between the windows left experts to the CPU.
+inline constexpr double kGapPart = 1.3, kPoolPart = 0.3;
+inline constexpr double copies_ms(double gap_ms, double pool_ms, double pool_part = kPoolPart) noexcept {
+    return kGapPart * gap_ms + pool_part * pool_ms;
+}
+
 }   // namespace lamina::core

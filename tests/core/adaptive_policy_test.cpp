@@ -6,6 +6,7 @@
 
 using lamina::core::adaptive_move_less;
 using lamina::core::AdaptiveMoveOrder;
+using lamina::core::copies_ms;
 using lamina::core::lower_share;
 
 namespace {
@@ -49,6 +50,11 @@ int main() {
     check(lower_share(false, true) > lower_share(true, true), "a card behind the first unloads the last one sooner");
     check(lower_share(false, false) == lower_share(true, false) && lower_share(true, false) == lower_share(true, true),
           "experts in RAM come first on every card, on the first one always");
+
+    check(copies_ms(2.0, 0.0) > 2.0, "a tier's copies may reach past the gap between windows");
+    check(copies_ms(2.0, 30.0) > copies_ms(2.0, 3.0) && copies_ms(1.5, 30.0) > copies_ms(2.0, 3.0),
+          "they take more time the longer the pool works, in a shorter gap too");
+    check(copies_ms(2.0, 30.0, 0.0) == copies_ms(2.0, 3.0, 0.0), "without the pool's part the gap alone counts");
 
     return failures == 0 ? 0 : 1;
 }
