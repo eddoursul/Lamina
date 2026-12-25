@@ -139,6 +139,9 @@ int main() {
     CHECK(Q2_K);
     CHECK(MXFP4);
     CHECK(NVFP4);
+    CHECK(TQ2_T);
+    CHECK(TQK6);
+    CHECK(TQK7);
     CHECK(TQP5);
     CHECK(TQP6);
     CHECK(TQP7);

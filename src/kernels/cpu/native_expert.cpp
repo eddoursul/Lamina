@@ -185,8 +185,10 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
             err = "native experts: a layer of trellis experts with a down or gate/up of another format";
             return false;
         }
-        if (n_embd > H || n_ff > FF || n_embd % kTqBlock || n_ff % kTqBlock) {
-            err = "native experts: the trellis experts' geometry is not whole blocks of the pool's rows";
+        if (n_embd != H || n_ff != FF) {   // (rotated experts, whose kernels take Flash-Next's widths alone)
+            err = std::string("native experts: ") + lamina::ggml_type_name((uint32_t) gu_type) + " experts of " +
+                  std::to_string(n_embd) + " x " + std::to_string(n_ff) + " values, whose kernels take " +
+                  std::to_string(H) + " x " + std::to_string(FF) + " alone";
             return false;
         }
         f.gu_type = gu_type;

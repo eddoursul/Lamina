@@ -234,14 +234,14 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
                 rp[k] = refs[k].data();
                 gp[k] = gots[k].data();
             }
-            const int kb = cpu::tq_kbits(f.gu_type);
-            cpu::tq_detail::tq_rows_scalar(kb, blob.data(), f.gu_row, (int) H, ta.data(), NT, rp, 0, (int) FF);
+            cpu::tq_detail::tq_rows_scalar(f.gu_type, blob.data(), f.gu_row, (int) H, ta.data(), NT, rp, 0, (int) FF);
             if (cpu::cpu_avx2_ok()) {
-                cpu::tq_detail::tq_rows_avx2(kb, blob.data(), f.gu_row, (int) H, ta.data(), NT, gp, 0, (int) FF);
+                cpu::tq_detail::tq_rows_avx2(f.gu_type, blob.data(), f.gu_row, (int) H, ta.data(), NT, gp, 0, (int) FF);
                 for (int k = 0; k < NT; ++k) ndiff += std::memcmp(refs[k].data(), gots[k].data(), (size_t) FF * 4) != 0;
             }
             if (cpu::cpu_avx512_ok()) {
-                cpu::tq_detail::tq_rows_avx512(kb, blob.data(), f.gu_row, (int) H, ta.data(), NT, gp, 0, (int) FF);
+                cpu::tq_detail::tq_rows_avx512(f.gu_type, blob.data(), f.gu_row, (int) H, ta.data(), NT, gp, 0,
+                                               (int) FF);
                 for (int k = 0; k < NT; ++k) ndiff += std::memcmp(refs[k].data(), gots[k].data(), (size_t) FF * 4) != 0;
             }
             std::printf("          trellis rows, AVX2 and AVX-512 against scalar: %zu differ  %s\n", ndiff,
@@ -474,9 +474,10 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
 
 int type_of(std::string name) {
     for (auto& c : name) c = (char) std::tolower((unsigned char) c);
-    if (name == "tqp5" || name == "tqp6" || name == "tqp7") return 147 + (name[3] - '5');   // not ggml's
-    for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
-        const char* n = ggml_type_name((ggml_type) t);
+    for (int t = 0; t <= lamina::GgmlType::TQP7; ++t) {
+        const bool tq = cpu::tq_supported(t);   // not ggml's
+        if (t >= GGML_TYPE_COUNT && !tq) continue;
+        const char* n = tq ? lamina::ggml_type_name((uint32_t) t) : ggml_type_name((ggml_type) t);
         if (n == nullptr) continue;
         std::string m(n);
         for (auto& c : m) c = (char) std::tolower((unsigned char) c);
@@ -492,8 +493,8 @@ std::vector<uint8_t> synthetic_blob(const cpu::NativeFmt& f, int seed) {
     std::normal_distribution<float> nd(0.f, 1.f);
     if (cpu::tq_supported(f.gu_type)) {   // any trellis stream is a valid one: random steps, a scale a block
         std::uniform_int_distribution<int> byte(0, 255);
-        const size_t bb = cpu::tq_block_bytes(f.gu_type);
-        for (size_t at = 0; at + bb <= blob.size(); at += bb) {
+        for (size_t at = 0, bb; at < blob.size(); at += bb) {
+            bb = cpu::tq_block_bytes(at < f.down_off ? f.gu_type : f.d_type);
             const ggml_fp16_t d = ggml_fp32_to_fp16(0.01f * (0.5f + (float) (byte(rng) % 7) / 7.0f));
             std::memcpy(blob.data() + at, &d, 2);
             for (size_t i = 2; i < bb; ++i) blob[at + i] = (uint8_t) byte(rng);

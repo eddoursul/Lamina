@@ -1,33 +1,43 @@
-// third_party/ggml-tq/ggml-common-tq.h - the pair-trellis expert formats of Gyro-L (TQP5, TQP6, TQP7: types 147-149 of
-// Agention's llama.cpp fork, agentionai/llama.cpp ggml/src/ggml-common.h; MIT, as third_party/ggml's LICENSE) and their
-// 2048-point codebook, for the engine's device kernels and its CPU kernels (src/kernels/cpu/tq_*.cpp).
+// third_party/ggml-tq/ggml-common-tq.h - the trellis expert formats of Agention's Gyro files (types 144-149 of their
+// llama.cpp fork, agentionai/llama.cpp ggml/src/ggml-common.h; MIT, as third_party/ggml's LICENSE) and their 2048-point
+// codebook, for the engine's device kernels and its CPU kernels (src/kernels/cpu/tq_*.cpp).
 //
-// A 128-weight block is {fp16 d; 64 steps of K bits} (K = 5, 6, 7), bit-packed LSB-first and circular: step t's state is the
-// 15 bits from stream bit (63 - t) * K.  The state hashes to a codebook point, x = s * 0x9e3779b1, lut[x >> 21], an fp16
-// pair: weights 2t and 2t + 1, times d.
+// A block of 128 weights is {fp16 d; n steps of K bits}.  A step's 15-bit state s hashes to x = s * 0x9e3779b1, and
+// lut[x >> 21], an fp16 pair, gives its first two weights, times d:
+//   TQP5, TQP6, TQP7 (Gyro-L)   64 steps of 2 weights, K = 5, 6, 7
+//   TQK6, TQK7 (Gyro-S)         32 steps of 4 weights, K = 6, 7: lut[(x >> 10) & 2047] gives the last two
+//   TQ2_T (Gyro-M)              the same with K = 8, its bytes in the steps' order
+// TQP and TQK pack the steps LSB-first into a circular stream: step t's state is the 15 bits from bit (n - 1 - t) * K.
+// TQ2_T's state is qs[t] and, above it, the low 7 bits of qs[t - 1] (step 0's: the block's last byte).
 #pragma once
 
 #include <stdint.h>
 
-#define QK_TQP 128
+#define QK_TQ 128
 #define TQ_STATE_BITS 15
 #define TQ_STATE_MASK ((1u << TQ_STATE_BITS) - 1u)
+#define TQ_HASH 0x9e3779b1u
 
-typedef struct {
+enum : int { TQ_ID_TQ2_T = 144, TQ_ID_TQK6, TQ_ID_TQK7, TQ_ID_TQP5, TQ_ID_TQP6, TQ_ID_TQP7 };
+
+// The format of type T (one of the ids above, ggml's enumerator or the engine's)
+template <int T> struct tq_format {
+    static_assert(T >= TQ_ID_TQ2_T && T <= TQ_ID_TQP7, "not a trellis type");
+    static constexpr int step_weights = T <= TQ_ID_TQK7 ? 4 : 2;
+    static constexpr int bits = T == TQ_ID_TQ2_T ? 8 : T <= TQ_ID_TQK7 ? 6 + (T - TQ_ID_TQK6) : 5 + (T - TQ_ID_TQP5);
+    static constexpr int stream_bytes = QK_TQ / step_weights * bits / 8;
+};
+
+template <int T> struct tq_block {
     uint16_t d;
-    uint8_t  qs[8*5];         // 64 steps x 5 bits
-} block_tqp5;
-static_assert(sizeof(block_tqp5) == 42, "wrong tqp5 block size/padding");
-typedef struct {
-    uint16_t d;
-    uint8_t  qs[8*6];         // 64 steps x 6 bits
-} block_tqp6;
-static_assert(sizeof(block_tqp6) == 50, "wrong tqp6 block size/padding");
-typedef struct {
-    uint16_t d;
-    uint8_t  qs[8*7];         // 64 steps x 7 bits
-} block_tqp7;
-static_assert(sizeof(block_tqp7) == 58, "wrong tqp7 block size/padding");
+    uint8_t  qs[tq_format<T>::stream_bytes];
+};
+static_assert(sizeof(tq_block<TQ_ID_TQ2_T>) == 34, "wrong tq2_t block size/padding");
+static_assert(sizeof(tq_block<TQ_ID_TQK6>) == 26, "wrong tqk6 block size/padding");
+static_assert(sizeof(tq_block<TQ_ID_TQK7>) == 30, "wrong tqk7 block size/padding");
+static_assert(sizeof(tq_block<TQ_ID_TQP5>) == 42, "wrong tqp5 block size/padding");
+static_assert(sizeof(tq_block<TQ_ID_TQP6>) == 50, "wrong tqp6 block size/padding");
+static_assert(sizeof(tq_block<TQ_ID_TQP7>) == 58, "wrong tqp7 block size/padding");
 
 // device memory in a CUDA translation unit, ordinary host data everywhere else
 #if defined(__CUDACC__)

@@ -1,6 +1,6 @@
 // src/kernels/cuda/iq_dot.cuh - the GGUF formats' dot products against q8_1 activations (one call covers a slice of a
 // block), for iq_kernels.cu and the parity test that keeps its earlier expert kernels: the i-quants, Q4_0, Q4_1, Q5_0,
-// Q5_1, Q2_K, IQ1_S, NVFP4, MXFP4, BF16 and Gyro-L's trellis here, the formats the dense products run too from
+// Q5_1, Q2_K, IQ1_S, NVFP4, MXFP4, BF16 and the Gyro files' trellis here, the formats the dense products run too from
 // vecdotq.cuh; and --expert-math exact's dots against the CPU's activation formats (Q8_K, Q8_0, Q8_1).
 //
 // Transcribed from llama.cpp (ggml/src/ggml-cuda/vecdotq.cuh at the commit in third_party/ggml/VERSION.txt; MIT
@@ -18,8 +18,8 @@
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/fp4_bits.cuh"
 #include "lamina/kernels/warp.cuh"
+#include "tq_lane.cuh"
 #include "tq_lut_i8.cuh"
-#include "tq_states8.cuh"
 #include "vecdotq.cuh"
 #include <type_traits>
 
@@ -1002,10 +1002,10 @@ template <> struct Split<GgmlType::IQ1_M> : SplitNoGrid {   // (a delta for each
         return w.d * a.d8 * ((sumi[0] + sumf[0]) * w.sc[0] + (sumi[1] + sumf[1]) * w.sc[1]);
     }
 };
-// Gyro-L's pair trellis (TQP5, TQP6, TQP7: third_party/ggml-tq): a call is a lane of 8 steps (tq_states8.cuh), 16
-// weights.  A state hashes to a point of the int8 codebook (`grid`, one global scale): two weights, so the lane's 16
-// are 4 ints of int8 and the dot is 4 dp4a.  The lane reads half of q8_1 block l / 2.
-template <int K> struct SplitTqp {
+// The Gyro files' trellis (third_party/ggml-tq): a call is a lane of 16 weights, 8 points (tq_lane.cuh) of the int8
+// codebook (`grid`, one global scale), two weights each: 4 ints of int8, and the dot is 4 dp4a.  The lane reads half of
+// q8_1 block l / 2.
+template <int T> struct SplitTq {
     using A = SplitAct<4>;
     struct W {
         int q[4];
@@ -1014,15 +1014,13 @@ template <int K> struct SplitTqp {
     static constexpr int grid_bytes = sizeof(tq_lut_i8);
     __device__ static const void* grid() { return tq_lut_i8; }
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const void* lut) {
-        const uint8_t* b = (const uint8_t*) vbq + (size_t) kbx * (2 + 8 * K);
-        uint32_t s[8];
-        tqp_states8<K>(b + 2, iqs / 4, s);
+        const uint8_t* b = (const uint8_t*) vbq + (size_t) kbx * sizeof(tq_block<T>);
+        uint32_t p[8];
+        tq_lane_points<T>(b + offsetof(tq_block<T>, qs), iqs / 4, p);
         const uint16_t* t = (const uint16_t*) lut;
         W w;
 #pragma unroll
-        for (int i = 0; i < 4; ++i)
-            w.q[i] = (int) ((uint32_t) t[(s[2 * i] * 0x9e3779b1u) >> 21] |
-                            ((uint32_t) t[(s[2 * i + 1] * 0x9e3779b1u) >> 21] << 16));
+        for (int i = 0; i < 4; ++i) w.q[i] = (int) ((uint32_t) t[p[2 * i]] | ((uint32_t) t[p[2 * i + 1]] << 16));
         w.dw = __half2float(__ushort_as_half(*(const uint16_t*) b));
         return w;
     }
@@ -1043,9 +1041,12 @@ template <int K> struct SplitTqp {
         return w.dw * (a.d8 * TQ_LUT_I8_SCALE) * (float) sumi;
     }
 };
-template <> struct Split<GgmlType::TQP5> : SplitTqp<5> {};
-template <> struct Split<GgmlType::TQP6> : SplitTqp<6> {};
-template <> struct Split<GgmlType::TQP7> : SplitTqp<7> {};
+template <> struct Split<GgmlType::TQ2_T> : SplitTq<GgmlType::TQ2_T> {};
+template <> struct Split<GgmlType::TQK6> : SplitTq<GgmlType::TQK6> {};
+template <> struct Split<GgmlType::TQK7> : SplitTq<GgmlType::TQK7> {};
+template <> struct Split<GgmlType::TQP5> : SplitTq<GgmlType::TQP5> {};
+template <> struct Split<GgmlType::TQP6> : SplitTq<GgmlType::TQP6> {};
+template <> struct Split<GgmlType::TQP7> : SplitTq<GgmlType::TQP7> {};
 
 // ---------------------------------------------------------------- NVFP4 and MXFP4
 // E2M1 codes (ggml-common.h's kvalues_fp4: the values doubled) against q8_1.  NVFP4: a block of 64 values is four
@@ -1350,17 +1351,20 @@ template <> struct Fmt<GgmlType::NVFP4> {
     }
 };
 
-#define LAMINA_TQP_FMT(T)                                                                                              \
+#define LAMINA_TQ_FMT(T)                                                                                               \
     template <> struct Fmt<T> {                                                                                        \
         static constexpr int qk = 128, ipb = 8, step = 4;                                                              \
         __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) {                            \
             return Split<T>::apply(Split<T>::load(v, kbx, iqs, tq_lut_i8), Split<T>::fetch(y, iqs));                   \
         }                                                                                                              \
     };
-LAMINA_TQP_FMT(GgmlType::TQP5)
-LAMINA_TQP_FMT(GgmlType::TQP6)
-LAMINA_TQP_FMT(GgmlType::TQP7)
-#undef LAMINA_TQP_FMT
+LAMINA_TQ_FMT(GgmlType::TQ2_T)
+LAMINA_TQ_FMT(GgmlType::TQK6)
+LAMINA_TQ_FMT(GgmlType::TQK7)
+LAMINA_TQ_FMT(GgmlType::TQP5)
+LAMINA_TQ_FMT(GgmlType::TQP6)
+LAMINA_TQ_FMT(GgmlType::TQP7)
+#undef LAMINA_TQ_FMT
 
 // A call's dot whole, for each entry: a format without a decode of its own, or a kernel of one entry a pass
 struct WholeCall {
@@ -1383,7 +1387,8 @@ template <int TY> constexpr bool kDecodesOnce = !std::is_same_v<typename Split<T
 
 // Every format above, for the dispatch switches: X(type) once per Fmt<type>.
 // clang-format off
-#define LAMINA_TQP_FMTS(X) X(GgmlType::TQP5) X(GgmlType::TQP6) X(GgmlType::TQP7)
+#define LAMINA_TQ_FMTS(X)                                                                                              \
+    X(GgmlType::TQ2_T) X(GgmlType::TQK6) X(GgmlType::TQK7) X(GgmlType::TQP5) X(GgmlType::TQP6) X(GgmlType::TQP7)
 // clang-format on
 // clang-format off
 #define LAMINA_FMTS(X)                                                                                                 \
@@ -1391,7 +1396,7 @@ template <int TY> constexpr bool kDecodesOnce = !std::is_same_v<typename Split<T
     X(GgmlType::Q5_K) X(GgmlType::Q6_K) X(GgmlType::IQ2_XXS) X(GgmlType::IQ2_XS) X(GgmlType::IQ3_XXS)                  \
     X(GgmlType::IQ1_S) X(GgmlType::IQ4_NL) X(GgmlType::IQ3_S) X(GgmlType::IQ2_S) X(GgmlType::IQ4_XS)                   \
     X(GgmlType::IQ1_M) X(GgmlType::BF16) X(GgmlType::MXFP4) X(GgmlType::NVFP4) X(GgmlType::Q2_0) X(GgmlType::Q4_1)     \
-    X(GgmlType::Q2_K) LAMINA_TQP_FMTS(X)
+    X(GgmlType::Q2_K) LAMINA_TQ_FMTS(X)
 // clang-format on
 
 inline int fmt_qk(int t) {

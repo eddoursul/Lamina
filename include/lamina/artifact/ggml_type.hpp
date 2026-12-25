@@ -27,7 +27,7 @@ inline constexpr std::size_t kWeightPad = 4096;
 
 // ggml.h's enum ggml_type (model_check.cpp static_asserts them against the build's ggml): Q2_0 (42) is PrismML's
 // ternary 2-bit encoding, F8_E4M3 (43) one byte a value with no scale; and the forks' ids this engine names: 143-149
-// Agention's APR trellis types (the engine's kernels take TQP5-TQP7, Gyro-L's), MXFP8 (63) unsloth's Inkling fork's,
+// Agention's APR types (is_trellis: those the engine has kernels for), MXFP8 (63) unsloth's Inkling fork's,
 // which wrote it as 43 before mainline took 43 (GgufFile tells the two apart by their bytes).  Unscoped in a struct:
 // the names are scoped, the values compare and switch as the int literals they name.
 struct GgmlType {
@@ -88,6 +88,10 @@ struct GgmlType {
     };
 };
 
+/// The trellis expert types the engine has kernels for (third_party/ggml-tq): Gyro-M's TQ2_T, Gyro-S's TQK6 and TQK7,
+/// Gyro-L's TQP5-TQP7
+constexpr bool is_trellis(int64_t t) noexcept { return t >= GgmlType::TQ2_T && t <= GgmlType::TQP7; }
+
 // The type's name as llama.cpp's tools print it, "?" for an id this engine does not know.
 inline const char* ggml_type_name(uint32_t t) {
     switch (t) {
@@ -128,7 +132,7 @@ inline const char* ggml_type_name(uint32_t t) {
         case GgmlType::Q2_0: return "Q2_0";
         case GgmlType::F8_E4M3: return "F8_E4M3";
         case GgmlType::MXFP8: return "MXFP8";
-        // Agention's llama.cpp fork: the APR trellis expert types (the engine's kernels: TQP5-TQP7, Gyro-L's)
+        // Agention's llama.cpp fork: the APR expert types
         case GgmlType::PTQ1_0: return "PTQ1_0";
         case GgmlType::TQ2_T: return "TQ2_T";
         case GgmlType::TQK6: return "TQK6";

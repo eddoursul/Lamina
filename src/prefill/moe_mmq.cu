@@ -28,9 +28,16 @@ void ck(cudaError_t e, const char* what) {
 int64_t pad512(int64_t n) { return (n + 511) / 512 * 512; }
 
 // ggml's tables stop at GGML_TYPE_COUNT: the trellis types' block sizes are here
-bool is_tq(int t) { return t >= GgmlType::TQP5 && t <= GgmlType::TQP7; }
-int64_t type_blck(int t) { return is_tq(t) ? 128 : (int64_t) ggml_blck_size((ggml_type) t); }
-size_t type_bytes(int t) { return is_tq(t) ? (size_t) (2 + 8 * (t - 142)) : ggml_type_size((ggml_type) t); }
+int64_t type_blck(int t) {
+    int elems = 0, bytes = 0;
+    if (lamina::is_trellis(t) && lamina::block_geometry((uint32_t) t, elems, bytes)) return elems;
+    return ggml_blck_size((ggml_type) t);
+}
+size_t type_bytes(int t) {
+    int elems = 0, bytes = 0;
+    if (lamina::is_trellis(t) && lamina::block_geometry((uint32_t) t, elems, bytes)) return (size_t) bytes;
+    return ggml_type_size((ggml_type) t);
+}
 
 // A warp's 128 values, four a lane, as H_128 (signs * x) (hadamard.hpp): hadamard_rotate's butterflies in its order
 __device__ __forceinline__ float4 rotate128(float4 v, const float* __restrict__ signs, int64_t i0, int64_t ne00,
@@ -340,9 +347,12 @@ bool supported(int t) {
         case GGML_TYPE_MXFP4:
         case GGML_TYPE_NVFP4:   // Inkling 2 Mini's experts
 #if defined(LAMINA_MMQ_OVERLAY)
+        case GGML_TYPE_TQ2_T:
+        case GGML_TYPE_TQK6:
+        case GGML_TYPE_TQK7:
         case GGML_TYPE_TQP5:
         case GGML_TYPE_TQP6:
-        case GGML_TYPE_TQP7:   // Gyro-L (cmake/lamina_ggml_tq_overlay.cmake)
+        case GGML_TYPE_TQP7:   // the Gyro files' (cmake/lamina_ggml_tq_overlay.cmake)
 #endif
             return true;
         default: return false;
@@ -415,6 +425,9 @@ void run_type(ggml_backend_cuda_context& ctx, ggml_type t, const mmq_args& a, gg
         case GGML_TYPE_MXFP4: run_case<GGML_TYPE_MXFP4>(ctx, a, prec, s); break;
         case GGML_TYPE_NVFP4: run_case<GGML_TYPE_NVFP4>(ctx, a, prec, s); break;
 #if defined(LAMINA_MMQ_OVERLAY)
+        case GGML_TYPE_TQ2_T: run_case<GGML_TYPE_TQ2_T>(ctx, a, prec, s); break;
+        case GGML_TYPE_TQK6: run_case<GGML_TYPE_TQK6>(ctx, a, prec, s); break;
+        case GGML_TYPE_TQK7: run_case<GGML_TYPE_TQK7>(ctx, a, prec, s); break;
         case GGML_TYPE_TQP5: run_case<GGML_TYPE_TQP5>(ctx, a, prec, s); break;
         case GGML_TYPE_TQP6: run_case<GGML_TYPE_TQP6>(ctx, a, prec, s); break;
         case GGML_TYPE_TQP7: run_case<GGML_TYPE_TQP7>(ctx, a, prec, s); break;
@@ -455,8 +468,8 @@ bool fits(int t, int64_t w_rows) {
         }
         if (!any) {
             static bool said[GGML_TYPE_COUNT] = {};
-            if (is_tq(t) || (t >= 0 && t < GGML_TYPE_COUNT && !said[t])) {
-                if (!is_tq(t)) said[t] = true;
+            if (lamina::is_trellis(t) || (t >= 0 && t < GGML_TYPE_COUNT && !said[t])) {
+                if (!lamina::is_trellis(t)) said[t] = true;
                 std::fprintf(stderr,
                              "lamina: prompt kernels: llama.cpp's MMQ has no tile for %s (%lld rows) on GPU %d "
                              "(cc %d, %zu bytes of shared memory per block): that product takes the non-MMQ path\n",
@@ -585,6 +598,9 @@ bool tab_type(int t) {
         case GGML_TYPE_Q5_0:
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
+        case GGML_TYPE_TQ2_T:
+        case GGML_TYPE_TQK6:
+        case GGML_TYPE_TQK7:
         case GGML_TYPE_TQP5:
         case GGML_TYPE_TQP6:
         case GGML_TYPE_TQP7: return true;

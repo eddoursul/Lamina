@@ -1,9 +1,9 @@
-// src/kernels/cpu/tq_avx512.cpp - Gyro-L's expert rows on AVX-512
-// F/BW/VL/VNNI (tq_cpu.hpp), reached behind cpu_avx512_ok() only.
+// src/kernels/cpu/tq_avx512.cpp - the trellis expert rows on AVX-512 F/BW/VL/VNNI (tq_cpu.hpp), reached behind
+// cpu_avx512_ok() only.
 //
 // Per 128-weight block the AVX2 kernel's decode, a ZMM of 32 int16 weights per q8_1 block; per token four VPDPWSSD
-// against the sign-extended int8 activations, an unpack/add tree to the
-// four exact sums, and the scalar kernel's float steps lane for lane.
+// against the sign-extended int8 activations, an unpack/add tree to the four exact sums, and the scalar kernel's float
+// steps lane for lane.
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/cpu/tq_cpu.hpp"
 
@@ -24,29 +24,30 @@ inline __m128i reduce4(__m512i p0, __m512i p1, __m512i p2, __m512i p3) {
     return _mm_add_epi32(_mm256_castsi256_si128(d), _mm256_extracti128_si256(d, 1));
 }
 
-template <int KB> inline __m256i lane_weights(const uint32_t* tab, uint64_t word) {
-    const auto at = [&](int j) { return tab[(uint32_t) (word >> ((7 - j) * KB)) & kTqStateMask]; };
-    return _mm256_set_epi32((int) at(7), (int) at(6), (int) at(5), (int) at(4), (int) at(3), (int) at(2), (int) at(1),
-                            (int) at(0));
+/// Lane l's 16 weights
+template <int T> inline __m256i lane_weights(const TqEntry<T>* tab, uint64_t lane) {
+    const auto at = [&](int j) { return tab[TqWords<T>::state(lane, j)]; };
+    if constexpr (TqWords<T>::kLaneSteps == 8)
+        return _mm256_set_epi32((int) at(7), (int) at(6), (int) at(5), (int) at(4), (int) at(3), (int) at(2),
+                                (int) at(1), (int) at(0));
+    else return _mm256_set_epi64x((long long) at(3), (long long) at(2), (long long) at(1), (long long) at(0));
 }
 
-template <int KB>
+template <int T>
 void rows_t(const uint8_t* w, size_t row_bytes, int n, const TqAct* a, int nt, float* const* out, int r0, int r1) {
     const int nb = n / kTqBlock;
-    constexpr size_t bsz = 2 + 8 * KB;
-    const uint32_t* tab = tq_state_table();
+    const TqEntry<T>* tab = tq_state_table<TqEntry<T>>();
     for (int r = r0; r < r1; ++r) {
         const uint8_t* x = w + (size_t) r * row_bytes;
         __m128 acc[kTqMaxTokens];
         for (int t = 0; t < nt; ++t) acc[t] = _mm_setzero_ps();
         for (int i = 0; i < nb; ++i) {
-            const uint8_t* blk = x + (size_t) i * bsz;
-            uint64_t word[8];
-            tq_lane_words<KB>(blk + 2, word);
+            const uint8_t* blk = x + (size_t) i * sizeof(tq_block<T>);
+            const TqWords<T> words(blk + offsetof(tq_block<T>, qs));
             __m512i wv[4];
             for (int k = 0; k < 4; ++k)
-                wv[k] = _mm512_inserti64x4(_mm512_castsi256_si512(lane_weights<KB>(tab, word[2 * k])),
-                                           lane_weights<KB>(tab, word[2 * k + 1]), 1);
+                wv[k] = _mm512_inserti64x4(_mm512_castsi256_si512(lane_weights<T>(tab, words.lane(2 * k))),
+                                           lane_weights<T>(tab, words.lane(2 * k + 1)), 1);
             const __m128 dx = _mm_set1_ps(tq_half_to_float(tq_ld16(blk)));
             const __m512i z = _mm512_setzero_si512();
             for (int t = 0; t < nt; ++t) {
@@ -71,11 +72,9 @@ void rows_t(const uint8_t* w, size_t row_bytes, int n, const TqAct* a, int nt, f
 
 }   // namespace
 
-void tq_rows_avx512(int kb, const uint8_t* w, size_t row_bytes, int n, const TqAct* a, int nt, float* const* out,
+void tq_rows_avx512(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const TqAct* a, int nt, float* const* out,
                     int r0, int r1) {
-    if (kb == 5) rows_t<5>(w, row_bytes, n, a, nt, out, r0, r1);
-    else if (kb == 6) rows_t<6>(w, row_bytes, n, a, nt, out, r0, r1);
-    else rows_t<7>(w, row_bytes, n, a, nt, out, r0, r1);
+    tq_with_type(ggml_type, [&](auto t) { rows_t<t()>(w, row_bytes, n, a, nt, out, r0, r1); });
 }
 
 }   // namespace lamina::kernels::cpu::tq_detail

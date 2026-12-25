@@ -41,7 +41,8 @@ struct Shape {
     std::vector<std::pair<int, int>> files;
 };
 const std::vector<Shape> kShapes = {
-    // (IQ3_S and its kind with IQ4_NL or Q2_0; the draft layer's Q2_0; UD-Q4_K_XL; Gyro-L, folded with identity signs)
+    // (IQ3_S and its kind with IQ4_NL or Q2_0; the draft layer's Q2_0; UD-Q4_K_XL; Gyro-L, -S and -M, folded with
+    // identity signs)
     {"Qwen3.8-Flash-Next",
      2560,
      640,
@@ -57,7 +58,9 @@ const std::vector<Shape> kShapes = {
       {13, 8},
       {147, 147},
       {148, 148},
-      {149, 149}}},
+      {149, 149},
+      {145, 146},
+      {144, 144}}},
     {"Qwen4-35B-A3B, Qwen3.6-35B-A3B",
      2048,
      512,
@@ -409,9 +412,11 @@ uint8_t* make_arena(const lamina::kernels::NativeExpertLayout& L, size_t stride,
                 blob[at] = at % 17 == 0 ? (uint8_t) (118 + rng() % 4) : (uint8_t) rng();
             continue;
         }
-        if (L.gu_type >= 147) {   // the trellis formats: any stream is a valid one, a scale a block
-            const size_t bb = 2 + 8 * (size_t) (L.gu_type - 142);
-            for (size_t at = 0; at + bb <= L.bytes; at += bb) {
+        if (lamina::is_trellis(L.gu_type)) {   // any stream is a valid one, a scale a block
+            for (size_t at = 0, bb; at < L.bytes; at += bb) {
+                int elems = 0, bytes = 0;
+                lamina::block_geometry((uint32_t) (at < L.down_off ? L.gu_type : L.d_type), elems, bytes);
+                bb = (size_t) bytes;
                 const ggml_fp16_t f16 = ggml_fp32_to_fp16(0.01f * (0.5f + (float) (rng() % 7) / 7.0f));
                 std::memcpy(blob + at, &f16, 2);
                 for (size_t i = 2; i < bb; ++i) blob[at + i] = (uint8_t) rng();
@@ -719,11 +724,11 @@ int main(int argc, char** argv) {
         }
         for (const auto& [gu, dn] : pairs) {
             lamina::kernels::NativeExpertLayout L = lamina::kernels::native_expert_layout(gu, dn, H, FF);
-            if (gu >= 147) L.had_block = 128;
+            if (lamina::is_trellis(gu)) L.had_block = 128;
             const size_t stride = (L.bytes + 255) & ~(size_t) 255;
             uint8_t* arena = make_arena(L, stride, gu * 100 + dn);
             const auto type_name = [](int t) {
-                return t == 147 ? "TQP5" : t == 148 ? "TQP6" : t == 149 ? "TQP7" : ggml_type_name((ggml_type) t);
+                return lamina::is_trellis(t) ? lamina::ggml_type_name((uint32_t) t) : ggml_type_name((ggml_type) t);
             };
             const char* names = type_name(gu);
             if (!bench) {

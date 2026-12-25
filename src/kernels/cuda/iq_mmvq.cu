@@ -111,9 +111,7 @@ constexpr int kFewRows = 2048;   // below it a matrix has too few rows to fill a
 int rows_a_warp(int type, int ncols, int n_out) {
     if (n_out < kFewRows) return ncols <= 2 ? 1 : 2;
     if (ncols == 1) {   // two where the decode is the most of the work
-        const bool costly =
-            type == GgmlType::IQ1_S || type == GgmlType::TQP5 || type == GgmlType::TQP6 || type == GgmlType::TQP7;
-        return costly ? 2 : 1;
+        return type == GgmlType::IQ1_S || lamina::is_trellis(type) ? 2 : 1;
     }
     const int fours_from = device_cc("iq_mmvq") >= kCcRtx50 ? 2 : type == GgmlType::IQ2_S ? 5 : 4;
     return ncols >= fours_from ? 4 : 2;
@@ -177,7 +175,7 @@ template <int TY> void launch_il(const Product& p, const Q81IlParts& x) {
 /// dense products)
 #define LAMINA_IQ_MMVQ_FMTS(X)                                                                                         \
     LAMINA_IQ_IL_FMTS(X) X(GgmlType::Q5_1) X(GgmlType::Q4_1) X(GgmlType::Q2_K) X(GgmlType::MXFP4) X(GgmlType::NVFP4)   \
-    LAMINA_TQP_FMTS(X)
+    LAMINA_TQ_FMTS(X)
 // clang-format on
 
 void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {

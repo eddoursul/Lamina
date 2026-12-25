@@ -211,7 +211,7 @@ constexpr int kInkEmbd = 2304, kInkFf = 1152;
 // three kernels: the gate and up rows of 160 calls (n_embd 2560), h's floats by column; h rotated and quantized, an
 // entry's 128 values a warp; the down rows (native_down_kernel).  At Flash-Next's widths alone, in its trellis
 // formats' calls of 16 weights; a token's q8_1 row is n_embd / 32 blocks, a down row G lanes.
-constexpr int kHadCallValues = Fmt<GgmlType::TQP5>::qk / Fmt<GgmlType::TQP5>::ipb;
+constexpr int kHadCallValues = QK_TQ / Fmt<GgmlType::TQP5>::ipb;   // every trellis format's
 constexpr int kHadXBlocks = (int) kWide.n_embd / 32, kHadGuCalls = (int) kWide.n_embd / kHadCallValues,
               kHadDownCalls = (int) kWide.n_ff / kHadCallValues, kHadDownG = 8,
               kHadGuThreads = 32 * 16;   // half a warp a column of h
@@ -608,18 +608,18 @@ template <typename dst_t> __device__ void dq_iq1_s(const void* vx, int64_t ibs, 
     for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>(d * (q[j] + delta));
 }
 
-// TQP: one 256-value call = two 128-blocks; thread tid decodes block tid / 16, lane (tid >> 1) & 7, its steps 4 * half
-// .. + 3 (8 values, 2 a step), through the fp16 codebook, what the fork's ggml reads the type as
-template <int K, typename dst_t> __device__ void dq_tqp(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+// The trellis: one 256-value call = two 128-blocks; thread tid decodes block tid / 16, lane (tid >> 1) & 7, its points
+// 4 * half .. + 3 (8 values), through the fp16 codebook, what the fork's ggml reads the type as
+template <int T, typename dst_t> __device__ void dq_tq(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const int blk = tid >> 4, l = (tid >> 1) & 7, half = tid & 1;
-    const uint8_t* b = (const uint8_t*) vx + (size_t) (2 * ibs + blk) * (2 + 8 * K);
-    const float d = __half2float(__ushort_as_half(*(const uint16_t*) b));
-    uint32_t s[8];
-    tqp_states8<K>(b + 2, l, s);
+    const auto* b = (const tq_block<T>*) vx + 2 * ibs + blk;
+    const float d = __half2float(__ushort_as_half(b->d));
+    uint32_t p[8];
+    tq_lane_points<T>(b->qs, l, p);
     dst_t* y = yy + blk * 128 + 16 * l + 8 * half;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const uint32_t pa = ((const uint32_t*) tq_lut_f16)[(s[4 * half + i] * 0x9e3779b1u) >> 21];
+        const uint32_t pa = ((const uint32_t*) tq_lut_f16)[p[4 * half + i]];
         y[2 * i + 0] = cvt<dst_t>(d * __half2float(__ushort_as_half((unsigned short) (pa & 0xFFFFu))));
         y[2 * i + 1] = cvt<dst_t>(d * __half2float(__ushort_as_half((unsigned short) (pa >> 16))));
     }
@@ -675,9 +675,12 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
         case GgmlType::BF16: dq_bf16(vx, ibs, y, tid); break;
         case GgmlType::MXFP4: dq_mxfp4(vx, ibs, y, tid); break;
         case GgmlType::NVFP4: dq_nvfp4(vx, ibs, y, tid); break;
-        case GgmlType::TQP5: dq_tqp<5>(vx, ibs, y, tid); break;
-        case GgmlType::TQP6: dq_tqp<6>(vx, ibs, y, tid); break;
-        case GgmlType::TQP7: dq_tqp<7>(vx, ibs, y, tid); break;
+        case GgmlType::TQ2_T: dq_tq<GgmlType::TQ2_T>(vx, ibs, y, tid); break;
+        case GgmlType::TQK6: dq_tq<GgmlType::TQK6>(vx, ibs, y, tid); break;
+        case GgmlType::TQK7: dq_tq<GgmlType::TQK7>(vx, ibs, y, tid); break;
+        case GgmlType::TQP5: dq_tq<GgmlType::TQP5>(vx, ibs, y, tid); break;
+        case GgmlType::TQP6: dq_tq<GgmlType::TQP6>(vx, ibs, y, tid); break;
+        case GgmlType::TQP7: dq_tq<GgmlType::TQP7>(vx, ibs, y, tid); break;
         case GgmlType::IQ2_XXS: dq_iq2_xxs(vx, ibs, y, tid); break;
         case GgmlType::IQ2_XS: dq_iq2_xs(vx, ibs, y, tid); break;
         case GgmlType::IQ3_XXS: dq_iq3_xxs(vx, ibs, y, tid); break;
@@ -734,8 +737,7 @@ bool is_iq(int t) {
            t == GgmlType::Q2_0 || t == GgmlType::Q3_K || t == GgmlType::Q4_K || t == GgmlType::Q5_K ||
            t == GgmlType::Q6_K || t == GgmlType::IQ1_S || t == GgmlType::Q4_0 || t == GgmlType::Q5_0 ||
            t == GgmlType::Q5_1 || t == GgmlType::Q8_0 || t == GgmlType::BF16 || t == GgmlType::MXFP4 ||
-           t == GgmlType::Q4_1 || t == GgmlType::Q2_K || t == GgmlType::NVFP4 ||
-           (t >= GgmlType::TQP5 && t <= GgmlType::TQP7);
+           t == GgmlType::Q4_1 || t == GgmlType::Q2_K || t == GgmlType::NVFP4 || lamina::is_trellis(t);
 }
 
 }   // namespace
@@ -817,6 +819,8 @@ void iq_dequant_experts_f16(int gu_type, int d_type, const uint8_t* const* blobs
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, bool fp_rows) noexcept {
     auto fp = [](int t) { return t == GgmlType::BF16 || t == GgmlType::MXFP4 || t == GgmlType::NVFP4; };
     if (!fp_rows && (fp(gu_type) || fp(d_type))) return false;
+    if ((lamina::is_trellis(gu_type) || lamina::is_trellis(d_type)) && (n_embd != kWide.n_embd || n_ff != kWide.n_ff))
+        return false;   // (the folded kernels' shape)
     const int qg = fmt_qk(gu_type), qd = fmt_qk(d_type);
     return qg > 0 && qd > 0 && is_iq(gu_type) && is_iq(d_type) && n_embd % qg == 0 && n_ff % qd == 0;
 }
@@ -968,7 +972,7 @@ struct Grouped {
         const unsigned parts = (unsigned) (L.n_ff / cpu::kHadamardBlock);
         // clang-format off
 #define LAMINA_GU_H(T) case T: native_gu_h_kernel<T><<<ggu, kHadGuThreads, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hf); break;
-        switch (L.gu_type) { LAMINA_TQP_FMTS(LAMINA_GU_H) default: refuse("native_expert_grouped: folded gate/up type %d", L.gu_type); }
+        switch (L.gu_type) { LAMINA_TQ_FMTS(LAMINA_GU_H) default: refuse("native_expert_grouped: folded gate/up type %d", L.gu_type); }
 #undef LAMINA_GU_H
         // clang-format on
         check("native_expert_grouped/gu");
@@ -977,7 +981,7 @@ struct Grouped {
         check("native_expert_grouped/rotate");
         // clang-format off
 #define LAMINA_DOWN_H(T) case T: downs<T, kHadDownG, kHadDownCalls, 1, 4>(); break;
-        switch (L.d_type) { LAMINA_TQP_FMTS(LAMINA_DOWN_H) default: refuse("native_expert_grouped: folded down type %d", L.d_type); }
+        switch (L.d_type) { LAMINA_TQ_FMTS(LAMINA_DOWN_H) default: refuse("native_expert_grouped: folded down type %d", L.d_type); }
 #undef LAMINA_DOWN_H
         check("native_expert_grouped/down");
         // clang-format on

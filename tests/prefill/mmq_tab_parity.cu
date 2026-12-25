@@ -1,13 +1,15 @@
 // mmq_tab_parity - the prompt experts' products read in place (mmq::Product::tab: each expert's matrix where its blob
 // lies) byte for byte against the gathered products they replace (the experts copied `expert_bytes` apart, a zeroed
 // 4096-byte tail after the last), for the configs' files' gate/up types (IQ2_S IQ3_XXS IQ3_S IQ4_XS Q4_K Q5_K) at
-// their shape [1280, 2560] and down types (Q2_0 IQ4_NL Q5_0 Q5_1 Q8_0) at [2560, 640].  In place the matrices lie at
+// their shape [1280, 2560] and down types (Q2_0 IQ4_NL Q5_0 Q5_1 Q8_0) at [2560, 640], the trellis types (the Gyro
+// files') at both.  In place the matrices lie at
 // scattered 256-byte-aligned addresses of an arena filled with an fp16 NaN pattern (0xFF 0x7C), each followed by the
 // tab_overread bytes the k loop reads past it, zeroed by zero_after, then by the pattern: a read further past a matrix
 // would put a non-finite value into the output.  Groups of 1-16 experts with mixed row counts (0 to 1,000), and
 // max_rows from 1 to 1,000 so that every tile width MMQ picks (8-128) is taken, few-tile launches (the stream-k grid
 // with its fixup) and many-tile ones, in both tile layouts (ggml's, and the experts' own from bounds on the host).
 // Both outputs are pre-filled with the NaN pattern and compared whole.
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/prefill/moe_mmq.hpp"
 
 #include "ggml.h"
@@ -21,6 +23,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -55,7 +58,9 @@ void fill_nan(const Dev& d) {
 
 // random blocks with sane fp16 scales where each format keeps them (d first; the K-quants' dmin, Q5_1's m after it)
 void fill_matrix(uint8_t* m, ggml_type t, int64_t rows, int64_t cols, std::mt19937& rng) {
-    const size_t bs = ggml_type_size(t), nb = (size_t) rows * (size_t) (cols / ggml_blck_size(t));
+    int block = 0, bytes = 0;
+    if (!lamina::block_geometry((uint32_t) t, block, bytes)) throw std::runtime_error("a type of no block size");
+    const size_t bs = (size_t) bytes, nb = (size_t) rows * (size_t) (cols / block);
     std::uniform_int_distribution<int> byte(0, 255);
     std::uniform_real_distribution<float> sc(0.0004f, 0.0024f);
     for (size_t i = 0; i < nb * bs; ++i) m[i] = (uint8_t) byte(rng);
@@ -164,8 +169,8 @@ void product_case(mmq::Context& ctx, ggml_type t, int64_t ROWS, int64_t COLS, co
         if (std::memcmp(ha.data(), hb.data(), out) == 0 && finite) continue;
         size_t i = 0;
         while (i < out && ha[i] == hb[i]) ++i;
-        std::printf("  FAIL %s n=%d rows=%lld max_rows=%lld, %s tiles: %s\n", ggml_type_name(t), n, (long long) total,
-                    (long long) max_rows, compact ? "the experts'" : "ggml's",
+        std::printf("  FAIL %s n=%d rows=%lld max_rows=%lld, %s tiles: %s\n", lamina::ggml_type_name((uint32_t) t), n,
+                    (long long) total, (long long) max_rows, compact ? "the experts'" : "ggml's",
                     finite ? ("first differing byte " + std::to_string(i)).c_str()
                            : "the gathered product is not finite");
         ++g_fail;
@@ -190,14 +195,19 @@ int main() {
         static const int kRows[] = {0, 1, 7, 8, 9, 31, 64, 100, 512, 1000};
         static const int kMax[] = {1,  7,  8,  9,  16, 17,  24,  25,  32,  33,  40,  41,  48,  56,  64,
                                    65, 72, 80, 88, 96, 100, 104, 112, 120, 128, 129, 200, 256, 512, 1000};
-        for (const ggml_type t :
-             {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
-              GGML_TYPE_Q2_0, GGML_TYPE_IQ4_NL, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0}) {
-            const bool down = t == GGML_TYPE_Q2_0 || t == GGML_TYPE_IQ4_NL || t == GGML_TYPE_Q5_0 ||
-                              t == GGML_TYPE_Q5_1 || t == GGML_TYPE_Q8_0;
+        std::vector<std::pair<int, bool>> matrices;   // a type, down rows
+        for (const int t :
+             {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K})
+            matrices.emplace_back(t, false);
+        for (const int t : {GGML_TYPE_Q2_0, GGML_TYPE_IQ4_NL, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0})
+            matrices.emplace_back(t, true);
+        for (int t = lamina::GgmlType::TQ2_T; lamina::is_trellis(t); ++t)
+            for (const bool down : {false, true}) matrices.emplace_back(t, down);
+        for (const auto& [type, down] : matrices) {
+            const auto t = (ggml_type) type;
             const int64_t ROWS = down ? 2560 : 1280, COLS = down ? 640 : 2560;
             if (!mmq::tab_takes((int) t, ROWS, COLS)) {
-                std::printf("FAIL %s: no pointer-table product in this build\n", ggml_type_name(t));
+                std::printf("FAIL %s: no pointer-table product in this build\n", lamina::ggml_type_name((uint32_t) t));
                 ++g_fail;
                 continue;
             }
@@ -217,8 +227,8 @@ int main() {
                 product_case(ctx, t, ROWS, COLS, c, rng, s);
             }
             std::printf("%s %-8s [%lld, %lld] %d products, %zu bytes read past each matrix\n",
-                        g_fail == f0 ? "ok  " : "FAIL", ggml_type_name(t), (long long) ROWS, (long long) COLS,
-                        g_cases - c0, mmq::tab_overread((int) t, COLS));
+                        g_fail == f0 ? "ok  " : "FAIL", lamina::ggml_type_name((uint32_t) t), (long long) ROWS,
+                        (long long) COLS, g_cases - c0, mmq::tab_overread((int) t, COLS));
         }
         cudaStreamDestroy(s);
     } catch (const std::exception& e) {

@@ -3,8 +3,8 @@
 // those widths changed (its tensors laid out to match, so the layout check passes) is refused, naming the limit (the
 // embedding's rows too).  A file whose MTP block holds a matrix the path does not read is refused where the start
 // loads that block, under the options a server's config gives (file_check_options); a float vector in F16, which the
-// load reads, is taken.  Routed experts of a type the GGUF reader sizes but ggml-cpu's type table lacks (MXFP8, an APR
-// trellis type the engine has no kernels for) are refused, naming it.
+// load reads, is taken.  Routed experts of a type the GGUF reader sizes but ggml-cpu's type table lacks (MXFP8, a
+// trellis type, whose kernels take Flash-Next's widths alone) are refused, naming it.
 #include "gguf_fixture.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
@@ -233,7 +233,8 @@ int main() {
         }
     }
     // routed experts of a type past ggml-cpu's type table (which ggml indexes unchecked): refused, named
-    for (const uint32_t t : {(uint32_t) lamina::GgmlType::MXFP8, (uint32_t) lamina::GgmlType::TQ2_T}) {
+    for (const uint32_t t :
+         {(uint32_t) lamina::GgmlType::MXFP8, (uint32_t) lamina::GgmlType::TQ2_T, (uint32_t) lamina::GgmlType::TQP5}) {
         Dims d = base;
         d.exp_type = t;
         d.exp_width = 128;   // whole blocks of either type

@@ -91,7 +91,7 @@ lamina serve -m D:\Models\Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf
 The server builds a config for the file and says in its window what it took:
 
 - **The preset**, one of `examples/*.json`, built into the server and picked by the file's header: ISTA-DASLab's
-  Qwen3.8-Flash-Next files take `iq3_s`, the family's other files (unsloth's quants, Agention's Gyro-L) `ud-q4_k_xl`,
+  Qwen3.8-Flash-Next files take `iq3_s`, the family's other files (unsloth's quants, Agention's Gyro files) `ud-q4_k_xl`,
   Qwen4-35B-A3B's `qwen4-35b-a3b-ud-q4_k_xl`, Qwen3.6-35B-A3B's `qwen36-ud-q4_k_xl`, Qwen3.8-27B's
   `qwen38-27b-ud-q6_k_m`, Hy4-flash's `hy4-flash-q4_k_m`, Inkling 2 Mini's `inkling2-mini-ud-iq4_xs`, Gemma 4's
   `gemma4-qat`, Mistral 5 Nano's `nemochonk-mxfp4`. Its engine options, sampling and port (8081 to 8089) are the config's; the model's name in the API is the file's, without the
@@ -135,8 +135,8 @@ The server builds a config for the file and says in its window what it took:
   experts (`<model>-learned.bin`, [below](#the-config)), which the next start begins from.
 
 The engine also runs Flash-Next's other GGUF files, most of unsloth's quants and
-[Agention's Gyro-L](https://huggingface.co/agentionai/Qwen3.8-Flash-Next-Gyro-GGUF) among them. Of unsloth's Dynamic
-3.1 quants it refuses UD-IQ1_S (a layer with its gate and up in two formats) and BF16, saying so at load. A quant's
+[Agention's Gyro-S, Gyro-M and Gyro-L](https://huggingface.co/agentionai/Qwen3.8-Flash-Next-Gyro-GGUF) among them (a
+`-noPLE` file with `--ple-gguf`, below). Of unsloth's Dynamic 3.1 quants it refuses UD-IQ1_S (a layer with its gate and up in two formats) and BF16, saying so at load. A quant's
 n-gram table can be one of unsloth's engram tables (BF16, Q8_0, Q5_1 or IQ4_NL): `--ple-gguf <the table's file>`, on
 the command line or in a config's `args` (the quant's own table shard then need not be downloaded, as with llama.cpp's
 `--ple`), or the file renamed over the quant's table shard as unsloth's README says. Of unsloth's Qwen4-35B-A3B quants

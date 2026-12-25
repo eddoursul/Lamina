@@ -1,4 +1,4 @@
-// third_party/ggml-tq/tq-mmq-tiles.cuh - the MMQ tile loader of Gyro-L's trellis types, appended to ggml-cuda's mmq-load-tiles.cuh
+// third_party/ggml-tq/tq-mmq-tiles.cuh - the MMQ tile loader of the Gyro files' trellis types, appended to ggml-cuda's mmq-load-tiles.cuh
 // by cmake/lamina_ggml_tq_overlay.cmake.  The function is agentionai/llama.cpp's (ggml/src/ggml-cuda/mmq-load-tiles.cuh, MIT, the
 // ggml authors, written by Laurent Zuijdwijk); the overlay's other lines route the trellis types to it the way IQ2_XS is routed
 // (the same Q8_0_16 tile layout, dot kernels and configs).
@@ -12,7 +12,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     GGML_UNUSED(x_gate);   // no fused gate/up path for the trellis types
     // ggml_cuda_mmq_get_util_funcs names this loader for every type; only trellis types reach it.
     constexpr ggml_type tq_type = ggml_cuda_type_is_tq(type) ? type : GGML_TYPE_TQP6;
-    typedef typename tq_block_info<tq_type>::block_t block_t;
+    typedef tq_block<tq_type> block_t;
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
     constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
@@ -27,8 +27,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     float * x_df = (float *) (x_qs + txs.qs);
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
 
-    static_assert(MMQ_ITER_K % QK_TQP == 0, "bad MMQ_ITER_K");
-    constexpr int threads_per_row = (MMQ_ITER_K / QK_TQP) * TQ_LANES; // 16 lanes x 16 weights = 256
+    static_assert(MMQ_ITER_K % QK_TQ == 0, "bad MMQ_ITER_K");
+    constexpr int threads_per_row = (MMQ_ITER_K / QK_TQ) * TQ_LANES; // 16 lanes x 16 weights = 256
     static_assert(warp_size % threads_per_row == 0, "bad warp size");
     constexpr int nrows = warp_size / threads_per_row;
     const int kqsx = threadIdx.x % threads_per_row;

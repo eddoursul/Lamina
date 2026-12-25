@@ -1,7 +1,7 @@
 // include/lamina/kernels/iq_kernels.hpp - the GGUF expert and embedding formats on the GPU: the i-quants (IQ1_S,
 // IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS), Q2_0, the K-quants Q3_K, Q4_K, Q5_K and Q6_K, Q5_0,
-// Q5_1 and Q8_0, Agention's trellis types TQP5-TQP7 (Gyro-L), and NVFP4, MXFP4 and BF16 (Inkling 2 Mini's experts as
-// its checkpoint and unsloth's largest file hold them).
+// Q5_1 and Q8_0, the trellis types (is_trellis: Agention's Gyro files), and NVFP4, MXFP4 and BF16 (Inkling 2 Mini's
+// experts as its checkpoint and unsloth's largest file hold them).
 //
 // The block layouts, codebook grids and dot products are llama.cpp's (ggml-common.h, ggml-cuda/vecdotq.cuh,
 // ggml-cuda/dequantize.cuh; MIT, see third_party/ggml/LICENSE and VERSION.txt), so a weight means exactly what it
@@ -102,9 +102,10 @@ inline NativeExpertLayout ungated_layout(NativeExpertLayout L) {
 /// down).  Other formats only have the fast kernels; native_expert_grouped refuses any other pair but q8_1's.
 bool native_expert_exact_supported(int gu_type, int d_type, int gu_act, int d_act) noexcept;
 /// Whether the GPU has the dot products (native_expert_grouped) and the dequantizers (the prompt path) for a layer's
-/// gate/up and down formats at this geometry.  `fp_rows`: BF16, MXFP4 and NVFP4 too - for a path whose loader reads
-/// their per-expert scales (NativeExpertLayout::scale_off) where a file has them and whose prompts give the FP4 tensor
-/// cores their own activations (Inkling 2's; Gemma 4's MXFP4, through MMQ::quantize); the other paths do neither.
+/// gate/up and down formats at this geometry (the trellis formats': Flash-Next's alone).  `fp_rows`: BF16, MXFP4 and
+/// NVFP4 too - for a path whose loader reads their per-expert scales (NativeExpertLayout::scale_off) where a file has
+/// them and whose prompts give the FP4 tensor cores their own activations (Inkling 2's; Gemma 4's MXFP4, through
+/// MMQ::quantize); the other paths do neither.
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, bool fp_rows = false) noexcept;
 /// Exact's dot products alone, for their test: `n_rows` rows of `type` (Q4_K, Q5_K, Q5_1, Q8_0; `row_bytes` apart,
 /// device) against one activation row in the CPU's vec_dot type (`n` values, device) -> out[r] (device); `q5k_fma`:

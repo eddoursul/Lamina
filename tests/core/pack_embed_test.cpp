@@ -49,9 +49,9 @@ int main() {
     int bad = 0;
     // the quantized types NativeEmbed dequantizes (F32, F16 and BF16 are the pack's float tensors): Q4_0 2, Q4_1 3,
     // Q5_0 6, Q5_1 7, Q8_0 8, Q2_K 10, Q3_K 11, Q4_K 12, Q5_K 13, Q6_K 14, the i-quants 16-23 and 29, MXFP4 39, NVFP4
-    // 40, Q2_0 42, TQP5-7 147-149
-    for (const uint32_t t : {2u,  3u,  6u,  7u,  8u,  10u, 11u, 12u, 13u, 14u,  16u,  17u, 18u,
-                             19u, 20u, 21u, 22u, 23u, 29u, 39u, 40u, 42u, 147u, 148u, 149u}) {
+    // 40, Q2_0 42, the trellis types 144-149
+    for (const uint32_t t : {2u,  3u,  6u,  7u,  8u,  10u, 11u, 12u, 13u,  14u,  16u,  17u,  18u,  19u,
+                             20u, 21u, 22u, 23u, 29u, 39u, 40u, 42u, 144u, 145u, 146u, 147u, 148u, 149u}) {
         if (!lamina::kernels::iq_supported((int) t)) {
             std::printf("FAIL: type %u is not one the embedding reads\n", t);
             ++bad;

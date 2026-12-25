@@ -1,8 +1,10 @@
-// include/lamina/kernels/cpu/tq_cpu.hpp - Gyro-L's pair-trellis experts (TQP5, TQP6, TQP7: third_party/ggml-tq) on the
-// CPU, against the q8_1 activations the GPUs take (block_q8_1: fp16 scale, fp16 sum, 32 x int8).
+// include/lamina/kernels/cpu/tq_cpu.hpp - the trellis experts of Agention's Gyro files (is_trellis:
+// third_party/ggml-tq) on the CPU, against the q8_1 activations the GPUs take (block_q8_1: fp16 scale, fp16 sum, 32 x
+// int8).
 //
-// THE DECODE: a 32768-entry table maps a state straight to its two weights as int16 at scale 2^13, rounded half away
-// from zero as the fork's ggml-cpu table is: exact for codebook values of 2^-3 and up, within 2^-14 below.
+// THE DECODE: a 32768-entry table maps a state straight to its weights, two (TQP5-TQP7) or four (TQK6, TQK7, TQ2_T), as
+// int16 at scale 2^13, rounded half away from zero as the fork's ggml-cpu table is: exact for codebook values of 2^-3
+// and up, within 2^-14 below.
 //
 // THE ARITHMETIC, the same on every ISA, so every path gives the same bits at any token-group size:
 //   S[i][k] = sum_j w16[i][32k + j] * q8[i][k][j]        exact in int32
@@ -22,12 +24,13 @@
 
 namespace lamina::kernels::cpu {
 
-inline bool tq_supported(int ggml_type) noexcept { return ggml_type >= GgmlType::TQP5 && ggml_type <= GgmlType::TQP7; }
-/// Bits per step: TQP5's 5, TQP6's 6, TQP7's 7 (0 for any other type).
-inline int tq_kbits(int ggml_type) noexcept { return tq_supported(ggml_type) ? 5 + (ggml_type - GgmlType::TQP5) : 0; }
-/// Values per block of the trellis types, and bytes per block (2 + 8 * bits: 42, 50, 58).
+inline bool tq_supported(int ggml_type) noexcept { return is_trellis(ggml_type); }
+/// Values per block of the trellis types, and bytes per block (0 for any other type).
 inline constexpr int kTqBlock = 128;
-inline size_t tq_block_bytes(int ggml_type) noexcept { return (size_t) (2 + 8 * tq_kbits(ggml_type)); }
+inline size_t tq_block_bytes(int ggml_type) noexcept {
+    int elems = 0, bytes = 0;
+    return tq_supported(ggml_type) && block_geometry((uint32_t) ggml_type, elems, bytes) ? (size_t) bytes : 0;
+}
 inline constexpr int kTqMaxTokens = kMmvqMaxCols;
 /// A row's weights at most: Flash-Next's n_embd (the trellis types are its experts'; tq_cpu.cpp asserts it)
 inline constexpr int kTqMaxWidth = 2560;
@@ -49,13 +52,14 @@ struct TqAct {
     const uint8_t* blocks;   ///< block_q8_1 rows
     const float* d;          ///< one scale per block of 32 values
 };
-/// The 32768-entry state table: weight 0 in the low 16 bits, weight 1 in the high ones.
-const uint32_t* tq_state_table();
-void tq_rows_scalar(int kb, const uint8_t* w, size_t row_bytes, int n, const TqAct* a, int nt, float* const* out,
+/// The 32768-entry state tables, a state's first weight in an entry's low 16 bits: of the formats of two weights a step
+/// (uint32_t) and of four (uint64_t).
+template <class Entry> const Entry* tq_state_table();
+void tq_rows_scalar(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const TqAct* a, int nt, float* const* out,
                     int r0, int r1);
-void tq_rows_avx2(int kb, const uint8_t* w, size_t row_bytes, int n, const TqAct* a, int nt, float* const* out, int r0,
-                  int r1);
-void tq_rows_avx512(int kb, const uint8_t* w, size_t row_bytes, int n, const TqAct* a, int nt, float* const* out,
+void tq_rows_avx2(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const TqAct* a, int nt, float* const* out,
+                  int r0, int r1);
+void tq_rows_avx512(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const TqAct* a, int nt, float* const* out,
                     int r0, int r1);
 }   // namespace tq_detail
 

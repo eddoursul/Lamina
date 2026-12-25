@@ -1,11 +1,11 @@
-# cmake/lamina_ggml_tq_overlay.cmake - the pinned ggml's MMQ prompt kernels as the engine builds them: Gyro-L's trellis types
-# (TQP5, TQP6, TQP7) added, the kernels a CUDA build never launches left out, each expert's matrix read where it lies.
+# cmake/lamina_ggml_tq_overlay.cmake - the pinned ggml's MMQ prompt kernels as the engine builds them: the trellis types of
+# Agention's Gyro files (TQ2_T, TQK6, TQK7, TQP5, TQP6, TQP7) added, the kernels a CUDA build never launches left out, each expert's matrix read where it lies.
 #
 # The agentionai llama.cpp fork has the trellis types in its ggml (ggml.h enum, ggml-cuda/tq.cuh, a tile loader, MMQ configs and
 # routing, template instances).  Upstream does not.  This script writes, at configure time, a small OVERLAY of the pinned ggml-cuda
 # headers into the build tree: copies of ggml.h, mmq.cuh, mmq-load-tiles.cuh and the mmq-config-*.cuh with the trellis types added
 # the way IQ2_XS is handled (the same Q8_0_16 tile layout, dot kernels and configs: the fork's own numbers for them are copies of
-# IQ2_XS's), plus tq.cuh / tq-mmq-tiles.cuh from third_party/ggml-tq and three template instances.  mmq.cuh's copy also leaves out
+# IQ2_XS's), plus tq.cuh / tq-mmq-tiles.cuh from third_party/ggml-tq and a template instance a type.  mmq.cuh's copy also leaves out
 # two kinds of mul_mat_q instances no launch of this engine reaches: those of the fused gate/up/GLU, which the engine never asks
 # for, and those of launch_mul_mat_q's force_tiling branch, which AMD's GPUs alone take; and mul_mat_q takes a base address
 # per expert (mmq_args.x_tab), so the prompt path reads an expert's matrix in a cache slot or staging, not a gathered copy.
@@ -111,25 +111,34 @@ function(lamina_ggml_tq_overlay GGML OUT)
 
   # ---- ggml.h: the enumerators (values above GGML_TYPE_COUNT: ggml's own tables never see them) --------------------------
   _tq_read(_h "${_inc}/ggml.h")
-  _tq_edit(_h BEFORE "        GGML_TYPE_COUNT   = 44,"
-    "        GGML_TYPE_TQP5    = 147, // Gyro-L's pair trellis (the agentionai fork's ids; this engine's overlay)
-        GGML_TYPE_TQP6    = 148,
-        GGML_TYPE_TQP7    = 149,
-")
+  set(_types TQ2_T TQK6 TQK7 TQP5 TQP6 TQP7)
+  set(_id 144)   # the agentionai fork's ids, in their order
+  set(_enums "")
+  set(_cases "")
+  set(_txs "")
+  set(_externs "")
+  foreach(_ty IN LISTS _types)
+    string(APPEND _enums "        GGML_TYPE_${_ty} = ${_id}, // the trellis overlay's (lamina_ggml_tq_overlay.cmake)\n")
+    string(APPEND _cases "        case GGML_TYPE_${_ty}:\n")
+    string(APPEND _txs "        case GGML_TYPE_${_ty}: return MMQ_DP4A_TXS_Q8_0_16;\n")
+    string(APPEND _externs "extern DECL_MMQ_CASE(GGML_TYPE_${_ty});\n")
+    math(EXPR _id "${_id} + 1")
+  endforeach()
+  _tq_edit(_h BEFORE "        GGML_TYPE_COUNT   = 44," "${_enums}")
   _tq_write("${OUT}/include/ggml.h" "${_h}")
 
   # ---- mmq.cuh: routing of the trellis types as IQ2_XS ----------------------------------------------------------------
   _tq_read(_m "${_cu}/mmq.cuh")
   _tq_edit(_m AFTER "        case GGML_TYPE_IQ2_XXS:\n        case GGML_TYPE_IQ2_XS:\n"
-    "        case GGML_TYPE_TQP5:\n        case GGML_TYPE_TQP6:\n        case GGML_TYPE_TQP7:\n")
+    "${_cases}")
   _tq_edit(_m AFTER "        case GGML_TYPE_IQ2_XS:  return MMQ_DP4A_TXS_Q8_0_16;\n"
-    "        case GGML_TYPE_TQP5:    return MMQ_DP4A_TXS_Q8_0_16;\n        case GGML_TYPE_TQP6:    return MMQ_DP4A_TXS_Q8_0_16;\n        case GGML_TYPE_TQP7:    return MMQ_DP4A_TXS_Q8_0_16;\n")
+    "${_txs}")
   _tq_edit(_m BEFORE "            case GGML_TYPE_IQ3_XXS:\n                return ggml_cuda_mmq_util_funcs(\n                    VDR_IQ3_XXS_Q8_1_MMQ,"
-    "            case GGML_TYPE_TQP5:\n            case GGML_TYPE_TQP6:\n            case GGML_TYPE_TQP7:\n                return ggml_cuda_mmq_util_funcs(\n                    VDR_IQ2_XS_Q8_1_MMQ,\n                    ggml_cuda_mmq_load_tiles_tq<type, J, fallback>,\n                    ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_dp4a<type, J, fallback>,\n                    ggml_cuda_mmq_write_back_dp4a<type, J, fallback, prec_src1>);\n")
+    "${_cases}                return ggml_cuda_mmq_util_funcs(\n                    VDR_IQ2_XS_Q8_1_MMQ,\n                    ggml_cuda_mmq_load_tiles_tq<type, J, fallback>,\n                    ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_dp4a<type, J, fallback>,\n                    ggml_cuda_mmq_write_back_dp4a<type, J, fallback, prec_src1>);\n")
   _tq_edit(_m BEFORE "        case GGML_TYPE_IQ3_XXS:\n            return ggml_cuda_mmq_util_funcs(\n                -1,\n                ggml_cuda_mmq_load_tiles_iq3_xxs<type, J, fallback>,"
-    "        case GGML_TYPE_TQP5:\n        case GGML_TYPE_TQP6:\n        case GGML_TYPE_TQP7:\n            return ggml_cuda_mmq_util_funcs(\n                -1,\n                ggml_cuda_mmq_load_tiles_tq<type, J, fallback>,\n                ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma<type, J, fallback, prec_src1>,\n                ggml_cuda_mmq_write_back_mma<type, J, fallback, prec_src1, false>);\n")
+    "${_cases}            return ggml_cuda_mmq_util_funcs(\n                -1,\n                ggml_cuda_mmq_load_tiles_tq<type, J, fallback>,\n                ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma<type, J, fallback, prec_src1>,\n                ggml_cuda_mmq_write_back_mma<type, J, fallback, prec_src1, false>);\n")
   _tq_edit(_m AFTER "extern DECL_MMQ_CASE(GGML_TYPE_IQ4_XS);\n"
-    "extern DECL_MMQ_CASE(GGML_TYPE_TQP5);\nextern DECL_MMQ_CASE(GGML_TYPE_TQP6);\nextern DECL_MMQ_CASE(GGML_TYPE_TQP7);\n")
+    "${_externs}")
 
   # ---- mmq.cuh: the mul_mat_q instances no launch of this engine reaches ---------------------------------------------
   # launch_mul_mat_q's force_tiling branch runs where multi_block_cu, on AMD's GCN and CDNA alone: the cc an NVIDIA GPU
@@ -225,7 +234,7 @@ void lamina_mmq_fixup(int J, bool fallback, int nthreads, int I, int blocks_per_
   # ---- mmq-load-tiles.cuh: the loader, at the end -------------------------------------------------------------------
   _tq_read(_l "${_cu}/mmq-load-tiles.cuh")
   _tq_write("${OUT}/mmq-load-tiles.cuh" "${_l}\n#include \"tq-mmq-tiles.cuh\"\n")
-  foreach(_n tq.cuh tq-mmq-tiles.cuh ggml-common-tq.h tq_lut_i8.cuh tq_states8.cuh)
+  foreach(_n tq.cuh tq-mmq-tiles.cuh ggml-common-tq.h tq_lut_i8.cuh tq_lane.cuh)
     configure_file("${_tq}/${_n}" "${OUT}/${_n}" COPYONLY)
   endforeach()
 
@@ -239,7 +248,7 @@ void lamina_mmq_fixup(int J, bool fallback, int nthreads, int I, int blocks_per_
     list(REMOVE_DUPLICATES _lines)
     foreach(_ln IN LISTS _lines)
       set(_add "")
-      foreach(_ty TQP5 TQP6 TQP7)
+      foreach(_ty IN LISTS _types)
         string(REPLACE "GGML_TYPE_IQ2_XS," "GGML_TYPE_${_ty}," _x "${_ln}")
         string(APPEND _add "${_x}")
       endforeach()
@@ -255,10 +264,10 @@ void lamina_mmq_fixup(int J, bool fallback, int nthreads, int I, int blocks_per_
     get_filename_component(_n "${_f}" NAME)
     configure_file("${_f}" "${OUT}/template-instances/${_n}" COPYONLY)
   endforeach()
-  foreach(_ty tqp5 tqp6 tqp7)
-    string(TOUPPER "${_ty}" _TY)
-    _tq_write("${OUT}/template-instances/mmq-instance-${_ty}.cu"
-         "// the trellis overlay (cmake/lamina_ggml_tq_overlay.cmake)\n\n#include \"../mmq.cuh\"\n\nDECL_MMQ_CASE(GGML_TYPE_${_TY});\n")
+  foreach(_ty IN LISTS _types)
+    string(TOLOWER "${_ty}" _lower)
+    _tq_write("${OUT}/template-instances/mmq-instance-${_lower}.cu"
+         "// the trellis overlay (cmake/lamina_ggml_tq_overlay.cmake)\n\n#include \"../mmq.cuh\"\n\nDECL_MMQ_CASE(GGML_TYPE_${_ty});\n")
   endforeach()
 
   if(_tq_fail)

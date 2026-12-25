@@ -1006,8 +1006,8 @@ if(LAMINA_ENABLE_CUDA)
   # symbols of ggml-cuda.cu they use in src/prefill/ggml_cuda_host.cu
   set(_lamina_gg ${_lamina_ggml})
   set(_lamina_mmq ${_lamina_gg}/src/ggml-cuda)
-  # An overlay of the pinned ggml-cuda headers, written at configure time (cmake/lamina_ggml_tq_overlay.cmake): Gyro-L's
-  # trellis types added, the MMQ kernels a CUDA build never launches left out, every MMQ instance compiled from it; off
+  # An overlay of the pinned ggml-cuda headers, written at configure time (cmake/lamina_ggml_tq_overlay.cmake): the Gyro
+  # files' trellis types added, the MMQ kernels a CUDA build never launches left out, every MMQ instance compiled from it; off
   # with a message on another ggml tree (trellis prompts then read in FP16, ggml's instances built from its own files)
   include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/lamina_ggml_tq_overlay.cmake)
   set(_lamina_tq_dir ${CMAKE_BINARY_DIR}/ggml-tq-overlay)
@@ -1046,7 +1046,7 @@ if(LAMINA_ENABLE_CUDA)
   set_target_properties(lamina_mmq_fp4 PROPERTIES CUDA_ARCHITECTURES "${_lamina_fp4_archs}")
   target_sources(lamina_mmq PRIVATE $<TARGET_OBJECTS:lamina_mmq_fp4>)
   if(LAMINA_TQ_OVERLAY_OK)
-    foreach(_t tqp5 tqp6 tqp7)
+    foreach(_t tq2_t tqk6 tqk7 tqp5 tqp6 tqp7)
       target_sources(lamina_mmq PRIVATE ${_lamina_mmq_inst}/mmq-instance-${_t}.cu)
     endforeach()
     target_sources(lamina_mmq PRIVATE src/prefill/mmq_fixup.cu)   # every type's stream-k fixup (the overlay's)
@@ -1138,7 +1138,8 @@ if(LAMINA_ENABLE_CUDA)
                         CUDA::cudart_static)
   add_test(NAME native_expert_parity_k_quants COMMAND native_expert_parity --synthetic q4_K/q5_1 q5_K/q8_0)
   add_test(NAME native_expert_parity_q5_0 COMMAND native_expert_parity --synthetic iq4_xs/q5_0 iq3_xxs/q5_0 iq2_s/q5_0)
-  add_test(NAME native_expert_parity_trellis COMMAND native_expert_parity --synthetic tqp5/tqp5 tqp6/tqp6 tqp7/tqp7)
+  add_test(NAME native_expert_parity_trellis COMMAND native_expert_parity --synthetic tqp5/tqp5 tqp6/tqp6 tqp7/tqp7
+                                                     tqk6/tqk7 tqk7/tqk6 tq2_t/tq2_t)
   add_test(NAME native_expert_parity_fp_rows COMMAND native_expert_parity --synthetic nvfp4/nvfp4 mxfp4/mxfp4 bf16/bf16)
   # --expert-math exact's expf: the CPU pool's (lamina_kernels_cpu) against the GPU's, over every float
   add_executable(swiglu_expf_parity tests/kernels/swiglu_expf_parity.cu)
