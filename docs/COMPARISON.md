@@ -6,7 +6,7 @@ through the API, on fixed text and sampled, start and memory) on 2026-10-18/19 a
 file cache's standby list emptied first, with its configs' draft layer trained on both models' own output, its prompts
 in two stages and UD-Q4_K_XL's experts read past the file cache; its agreement with llama.cpp on 2026-10-18 at
 08877797, whose arithmetic is the same. Lamina's configs have since gained a third GPU, a second RTX 3090, which these
-measurements predate; the Gyro-L section's runs of 2026-12-24 use it.
+measurements predate; the Gyro section's runs of 2026-12-25 use it.
 
 **In short**, with both GPUs:
 
@@ -27,9 +27,10 @@ measurements predate; the Gyro-L section's runs of 2026-12-24 use it.
   other: UD-Q4_K_XL 2.2-3.4x as far as those backends are apart (KL), from llama.cpp's 8-bit rounding of the file's
   Q8_0 hyper-connection weights; IQ3_S with the 4-bit V cache its config runs (k8v4) 1.5-4.5x (with 8-bit KV
   0.8-1.4x).
-- [Gyro-L](#gyro-l-and-the-three-files-at-one-build), Agention's trellis file in Huihui's abliterated build, which Lamina runs on every
-  path: on fixed text at one build it generates 9-21% slower than IQ3_S and 1-19% faster than UD-Q4_K_XL, reads long prompts
-  3-7% slower than IQ3_S, and takes IQ3_S's RAM. On human text, in Lamina, it stands closer to UD-Q4_K_XL than IQ3_S does.
+- [Agention's Gyro files](#the-gyro-files-beside-iq3_s-and-ud-q4_k_xl), trellis experts that Lamina runs on every path. Gyro-S writes
+  4-19% slower than IQ3_S on fixed text and Gyro-M 10-22%, with 29 and 36 GB of RAM taken instead of 54, and Gyro-S needs two of the
+  three GPUs. Gyro-L (Huihui's abliterated build) writes 8-14% slower than IQ3_S and 6-23% faster than UD-Q4_K_XL, and takes IQ3_S's RAM.
+  On human text, in Lamina, it stands closer to UD-Q4_K_XL than IQ3_S does.
 - [Qwen3.6-35B-A3B](#qwen36-35b-a3b), its layers split over both GPUs: generation 33-61% faster than llama.cpp's
   with both GPUs (edits 2.5x as fast), prompts 49-86% faster; sampled at its config's settings 1-7% slower than greedy.
   [Qwen3.8-27B](#qwen38-27b) (UD-Q6_K_M, the full context on both GPUs): Lamina writes code 56% faster than llama.cpp,
@@ -157,50 +158,57 @@ memory.
 | RAM taken (GB) | 84 | 69 | 69 | 81 | 80 |
 <!-- /matrix:api-ud-q4_k_xl -->
 
-### Gyro-L, and the three files at one build
+### The Gyro files beside IQ3_S and UD-Q4_K_XL
 
-Agention's Gyro-L in Huihui's abliterated build: 108 GB in one file, experts 45.1 GiB of pair-trellis types (TQP5, TQP6, TQP7) in a
-block-Hadamard basis, dense tensors in Q8_0, a 54 GB Q8_0 n-gram table. Mainline llama.cpp cannot read it (Agention's fork can). The
-same requests as above on 2026-12-24, at one build (dbd0c2c99) with the development PC's configs and all three GPUs, the other RTX 3090
-a third tier, one run each. The other tables' Lamina columns were measured with two GPUs at an older build. Gyro-L's config has K and
-V in 8 bits and the default head split, without `--prompt-shift`: 9,232 slots on the 3090 while the context is short, 7,070 on the
-5070 Ti, 12,114 on the other 3090. Its table's direct reads empty the OS file cache of its one file under Windows, so the engine reads
-its experts from the drive at every start.
+Agention's Gyro files hold their experts as trellis codes in a block-Hadamard basis: 24.0 GiB in Gyro-S (v3; TQK6, TQK7), 29.9 in Gyro-M
+(v2; TQ2_T) and 45.1 in Gyro-L (TQP5, TQP6, TQP7; here Huihui's abliterated build). Their dense tensors are Q8_0, on Gyro-S mostly
+Q5_K. Mainline llama.cpp cannot read them (Agention's fork can). Gyro-S and Gyro-M are the files without the n-gram table, which they
+read from UD-Q4_K_XL's last shard and from Gyro-L (`--ple-gguf`).
+
+The same requests as above on 2026-12-25, at one build (e0ba2ea19) with the development PC's configs, the other RTX 3090 a third tier except on
+Gyro-S, one run each. The other tables' Lamina columns were measured with two GPUs at an older build. The Gyro configs have K and V in 8
+bits. Gyro-S and Gyro-M read prompts from 6,144 and 8,192 tokens in two stages (`--prompt-split-from`), the others from two chunks on.
+Gyro-L's table lies in its one file, whose OS file cache the table's direct reads empty under Windows, so the engine reads its experts from
+the drive at every start.
 
 <!-- matrix:api-files -->
-| | Gyro-L | IQ3_S | UD-Q4_K_XL |
-|---|---|---|---|
-| Prompt, 16K tokens (t/s) | 3734 | 3840 | 3995 |
-| Prompt, 32K tokens (t/s) | 4456 | 4808 | 4754 |
-| Prompt, 64K tokens (t/s) | 5470 | 5746 | 5418 |
-| Prompt, 128K tokens (t/s) | 5788 | 6112 | 5770 |
-| Generation: code, 28-token prompt (t/s) | 195.9 | 223.6 | 177.9 |
-| Generation: thinking, 3,000 tokens | 142.5 | 172.6 | 151.3 |
-| Generation: edit, the prompt's file returned (2.4K tokens) | 294.7 | 354.9 | 240.5 |
-| Generation after the 16K prompt | 171.7 | 204.2 | 168.4 |
-| Generation after the 32K prompt | 159.9 | 195.1 | 160.1 |
-| Generation after the 64K prompt | 148.0 | 182.9 | 153.4 |
-| Generation after the 128K prompt | 144.3 | 162.8 | 145.0 |
-| Follow-up turn after the 16K prompt: new tokens, prompt time | 34 in 0.11 s | 34 in 0.09 s | 34 in 0.10 s |
-| Start to the API, the model file cached (s) | 20 | 15 | 31 |
-| VRAM taken: 3090 / 5070 Ti / other 3090 (GiB) | 22.5 / 13.4 / 22.4 | 22.5 / 13.4 / 22.5 | 22.5 / 13.4 / 19.2 |
-| RAM taken (GB) | 53 | 54 | 82 |
+| | Gyro-S | Gyro-M | Gyro-L | IQ3_S | UD-Q4_K_XL |
+|---|---|---|---|---|---|
+| Prompt, 16K tokens (t/s) | 4219 | 4170 | 3729 | 3775 | 4016 |
+| Prompt, 32K tokens (t/s) | 4454 | 4642 | 4564 | 4881 | 4858 |
+| Prompt, 64K tokens (t/s) | 5485 | 5574 | 5415 | 5827 | 5430 |
+| Prompt, 128K tokens (t/s) | 5807 | 5897 | 5651 | 6106 | 5718 |
+| Generation: code, 28-token prompt (t/s) | 220.6 | 218.4 | 205.6 | 218.0 | 181.6 |
+| Generation: thinking, 3,000 tokens | 147.4 | 146.4 | 152.6 | 177.7 | 155.5 |
+| Generation: edit, the prompt's file returned (2.4K tokens) | 346.1 | 332.1 | 320.6 | 360.6 | 275.5 |
+| Generation after the 16K prompt | 183.2 | 176.5 | 176.9 | 200.9 | 174.5 |
+| Generation after the 32K prompt | 177.3 | 170.6 | 162.5 | 191.7 | 166.6 |
+| Generation after the 64K prompt | 179.6 | 162.5 | 151.6 | 184.6 | 150.1 |
+| Generation after the 128K prompt | 164.3 | 157.9 | 143.5 | 169.6 | 145.7 |
+| Follow-up turn after the 16K prompt: new tokens, prompt time | 34 in 0.10 s | 34 in 0.10 s | 34 in 0.10 s | 34 in 0.09 s | 34 in 0.10 s |
+| Start to the API, the model file cached (s) | 13 | 16 | 22 | 22 | 30 |
+| VRAM taken: 3090 / 5070 Ti / other 3090 (GiB) | 22.5 / 13.4 / 0.0 | 22.5 / 13.4 / 22.5 | 22.5 / 13.4 / 22.4 | 22.5 / 13.4 / 22.5 | 22.5 / 13.4 / 19.0 |
+| RAM taken (GB) | 29 | 36 | 53 | 54 | 82 |
 <!-- /matrix:api-files -->
 
 Generation on fixed text, the same build, two runs averaged:
 
 <!-- matrix:fixed-files -->
-| Text | Gyro-L t/s (tokens a pass) | IQ3_S t/s (tokens a pass) | UD-Q4_K_XL t/s (tokens a pass) |
-|---|---|---|---|
-| code (400 tokens) | 214.9 (4.04) | 242.3 (4.08) | 180.8 (3.80) |
-| thinking (1,200) | 144.8 (2.25) | 182.6 (2.42) | 143.1 (2.04) |
-| after the 16K prompt (400) | 174.4 (3.08) | 191.1 (2.85) | 162.4 (2.86) |
-| edit (2,397) | 296.3 (7.54) | 365.8 (7.54) | 249.4 (7.54) |
+| Text | Gyro-S t/s (tokens a pass) | Gyro-M t/s (tokens a pass) | Gyro-L t/s (tokens a pass) | IQ3_S t/s (tokens a pass) | UD-Q4_K_XL t/s (tokens a pass) |
+|---|---|---|---|---|---|
+| code (400 tokens) | 247.7 (4.04) | 206.0 (3.30) | 228.1 (4.04) | 258.7 (4.10) | 185.3 (3.80) |
+| thinking (1,200) | 146.5 (1.96) | 141.4 (1.97) | 156.5 (2.25) | 181.7 (2.40) | 147.3 (2.04) |
+| after the 16K prompt (400) | 185.2 (2.92) | 170.0 (2.75) | 179.7 (3.05) | 194.5 (2.88) | 162.0 (2.83) |
+| edit (2,397) | 359.5 (7.54) | 339.1 (7.54) | 323.3 (7.54) | 376.1 (7.54) | 281.0 (7.54) |
 <!-- /matrix:fixed-files -->
 
-Gyro-L's experts cost more to decode than IQ3_S's, on as many bytes (a dot of 16 weights instead of 32, each state hashed into a codebook
-in shared memory: T1 44-59 against 37 us, T8 197-236 against 139-153 on the 3090), its dense tensors and head are Q8_0, and its
-input and h are rotated once a layer. Its prompts come close to the others' because the prompt path's products cost the formats alike.
+On thinking text the drafts pass less often on Gyro-S and Gyro-M (2.0 tokens a pass, IQ3_S 2.4), while a pass takes about as long as IQ3_S's.
+The draft layer was trained on the output of IQ3_S and UD-Q4_K_XL. The trellis experts cost more to decode than IQ3_S's (a dot of 16 weights
+instead of 32, each state hashed into a codebook in shared memory; the CPU decodes them at 16-19 GB/s), and every input and h is rotated
+once a layer. All 24,576 of Gyro-S's experts fit on the RTX 3090 and the 5070 Ti: with the third GPU it ran no faster and that card drew 72 W more.
+
+Lamina against Agention's fork (c33ceb8, its CPU backend) along 400 tokens of Lamina's greedy texts, both with UD-Q4_K_XL's table, argmax agreement
+and KL: Gyro-S 99.8%, 8.2e-4 on code and 95.8%, 5.4e-3 on thinking, Gyro-M 98.5%, 2.6e-3 and 95.5%, 4.3e-3.
 
 ## Sampled generation
 
@@ -293,7 +301,7 @@ deterministic, a target below them taking the 64th's log-probability), argmax ag
 Gyro-L's lead on the first row's perplexity comes from the agent's session alone (x0.858), a text that rounding alone moves by 4-6%
 (the same file in stock against exact arithmetic x0.958); on the other four texts it stands at x0.991-1.016. These are distances from
 another quantization, not from the original weights, and the abliterated build differs from its base by design: Agention's own table against Q8_0 (another corpus) gives UD-Q4_K_XL 0.078, Gyro-L 0.146 and its abliterated build
-0.164.
+0.164, Gyro-M 0.249, IQ3_XXS 0.311 and Gyro-S 0.339.
 
 ## Qwen3.6-35B-A3B
 
@@ -793,7 +801,7 @@ pictures' rows the same: the argmax 98.0% / 99.0% / 99.5% of 200 positions, mean
 
 | | llama.cpp | Strata | Lamina |
 |---|---|---|---|
-| Model files | any GGUF of the model | ISTA-DASLab's GSQ-RCO sizes (Q2_0 to IQ3_S), their Coder, Swift 1.5 (i-quant and Q2_0 experts); unsloth's UD-Q4_K_XL and UD-IQ4_XS | any GGUF of the family it reads, with `lamina serve -m`: ISTA-DASLab's IQ3_S, unsloth's UD-Q4_K_XL and most of unsloth's other quants (K-quant, Q5_0, Q5_1 and Q8_0 experts; not UD-IQ1_S, whose one layer has two gate/up formats, nor BF16) and Agention's Gyro-L (trellis experts in a Hadamard basis) |
+| Model files | any GGUF of the model | ISTA-DASLab's GSQ-RCO sizes (Q2_0 to IQ3_S), their Coder, Swift 1.5 (i-quant and Q2_0 experts); unsloth's UD-Q4_K_XL and UD-IQ4_XS | any GGUF of the family it reads, with `lamina serve -m`: ISTA-DASLab's IQ3_S, unsloth's UD-Q4_K_XL and most of unsloth's other quants (K-quant, Q5_0, Q5_1 and Q8_0 experts; not UD-IQ1_S, whose one layer has two gate/up formats, nor BF16) and Agention's Gyro-S, Gyro-M and Gyro-L (trellis experts in a Hadamard basis) |
 | Speculative decoding | none: no graph for this model's MTP layer | the MTP layer's drafts, up to 3 a pass; prompt lookup (up to 5 tokens where it pays) | the MTP layer's drafts; prompt lookup (up to 7 tokens after a 16+-token match) |
 | Several GPUs | a layer or row split | a layer split, each card holding its layers' experts; helper expert caches on up to three more cards (experimental) | up to three more cards as expert tiers, each its share of every layer; the first also the next layer's likely experts copied ahead, the prompt's experts the main card lacks and part of the output head; prompts of several chunks in two or three stages, one on each card |
 | Experts in VRAM | a fixed placement | ranked by use, updated every 4 verify passes | ranked by use on every card, updated every pass |
