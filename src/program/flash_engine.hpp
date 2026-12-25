@@ -163,6 +163,8 @@ public:
     std::unique_ptr<lamina::core::SplitHead> split_head;
     lamina::core::ExpertCache xcache;
     std::vector<std::pair<int32_t, int32_t>> profile;
+    bool auto_cache = false;           // the cache's size is what its card has free (size_cache)
+    std::vector<int64_t> slot_sizes;   // its slots' bytes with a profile, an expert's each (none: all the largest)
     int64_t prefilled = 0;
     std::vector<lamina::core::ExpertCache::SlotFill> main_fill;   // the arena's experts of the profile fill, queued
                                                                   // with the tiers' (make_tiers)
@@ -233,7 +235,9 @@ private:
     int load_drafter();    ///< the MTP draft layer
     int probe_tiers();     ///< the GPU tiers' probe: the ones that run, auto's order, each card's settings
     int make_host();       ///< the host: the PLE table's RAM load, the CPU pool and its cores, the head
-    int size_cache();      ///< the main GPU's expert cache
+    int size_cache();      ///< the size of the main GPU's expert cache
+    int pin_experts();     ///< the vram-only experts and, with any, the arena without them
+    int open_cache();      ///< the main GPU's expert cache
     int fill_cache();      ///< the cache's fill from the profile
     int make_drive();      ///< the drive, the routing trace, the generate mode's counters
     int upload_residency();        ///< the residency table, the hits, the main GPU's adaptive tier

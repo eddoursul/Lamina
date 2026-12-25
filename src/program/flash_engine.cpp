@@ -193,6 +193,8 @@ int FlashEngine::start() {
     if (const int rc = probe_tiers(); rc != 0) return rc;
     if (const int rc = make_host(); rc != 0) return rc;
     if (const int rc = size_cache(); rc != 0) return rc;
+    if (const int rc = pin_experts(); rc != 0) return rc;
+    if (const int rc = open_cache(); rc != 0) return rc;
     if (const int rc = fill_cache(); rc != 0) return rc;
     if (const int rc = make_drive(); rc != 0) return rc;
     if (const int rc = upload_residency(); rc != 0) return rc;
@@ -752,7 +754,7 @@ int FlashEngine::place_experts() {
     // them to the K/V; that GPU computes them whenever they are routed, and the arena leaves them out (each GiB pinned
     // is a GiB of RAM).  The main GPU's are the profile's first, a tier's the ones right after the cards' before it:
     // each card holds the experts it holds without pins (the main one, the faster, the hottest).  So with pins the
-    // arena loads once the main GPU's cache is sized, just before its fill.  A tier's pins need its share of the
+    // arena loads once the main GPU's cache is sized (pin_experts).  A tier's pins need its share of the
     // prompts: the first tier's is the prompt path's offload, the second's --prompt-tiers 2 (a fourth GPU has none).
     pinning = o.vram_pin_gib > 0 || o.vram_pin_auto || first_tier_pins > 0;
     {
@@ -810,7 +812,7 @@ int FlashEngine::place_experts() {
         }
     }
     // vram-only=auto: only when the experts would not fit the RAM (and leave its spare) beside the other cards' pins;
-    // then they load once the main GPU's cache is sized, as with any pins, and take() works out how many
+    // then they load once the main GPU's cache is sized, as with any pins, and pin_experts works out how many
     if (pin_auto != -2) {
         const lamina::kernels::cpu::ExpertLayout& lay = xlay;
         uint64_t named = (uint64_t) (o.vram_pin_gib * kGiB) + first_tier_pins;
@@ -1080,11 +1082,9 @@ int FlashEngine::make_host() {
     return 0;
 }
 
-// the main GPU's expert cache
+// the size of the main GPU's expert cache: after the weights, the session and the head, so the card's free memory is
+// what this process has left
 int FlashEngine::size_cache() {
-    // ---- the VRAM tier's slot storage.  Allocated AFTER the weights, the session and the head, so `cudaMemGetInfo`
-    // inside `open` sees the memory this process actually has left rather than the card's idle figure - and refuses
-    // with both numbers if the slots do not fit, instead of handing back a cache smaller than it was asked for.
     mem_mark("the weights, the session, the drafter and the head");
     if (o.expert_cache_bytes > 0)   // the main GPU's cache=SIZE: slots of the
                                     // largest blob, each sized for its pair below
@@ -1116,7 +1116,7 @@ int FlashEngine::size_cache() {
         std::fprintf(stderr, "lamina: profile %s: %zu ranked pairs, built for %lld slots\n", o.expert_profile.c_str(),
                      profile.size(), (long long) pslots);
     }
-    const bool auto_cache = rv.expert_cache < 0;
+    auto_cache = rv.expert_cache < 0;
     if (rv.expert_cache < 0) {
         size_t free_b = 0, total_b = 0;
         lamina::core::device_mem_info(&free_b, &total_b);
@@ -1148,7 +1148,6 @@ int FlashEngine::size_cache() {
     }
     // a native pack's blobs differ per layer, so with a profile its slots are sized per pair: the
     // same VRAM holds ~30% more IQ3_XXS experts than slots of the largest blob would
-    std::vector<int64_t> sized_slots;
     if (rv.expert_cache > 0 && !profile.empty()) {
         size_t free_b = 0, total_b = 0;
         lamina::core::device_mem_info(&free_b, &total_b);
@@ -1162,10 +1161,133 @@ int FlashEngine::size_cache() {
             const uint64_t b = (uint64_t) lamina::core::ExpertCache::slot_stride((int64_t) lay.blob_bytes(pr.first));
             if (used + b > cap) break;
             used += b;
-            sized_slots.push_back((int64_t) lay.blob_bytes(pr.first));
+            slot_sizes.push_back((int64_t) lay.blob_bytes(pr.first));
         }
-        rv.expert_cache = (int) sized_slots.size();
+        rv.expert_cache = (int) slot_sizes.size();
     }
+    return 0;
+}
+
+// the vram-only experts chosen, then the arena without them.  Before the cache opens: once it has filled the main GPU,
+// an arena near the pinned RAM's limit leaves every later CUDA call out of memory (Windows)
+int FlashEngine::pin_experts() {
+    if (!pinning) return 0;
+    const auto& lay = xlay;
+    const size_t n_main = (size_t) std::min<int64_t>((int64_t) profile.size(), rv.expert_cache);
+    tier_pins.assign(rv.tier_gpus.size(), {});
+    vram_only.assign((size_t) (g.n_layers * g.n_expert), 0);
+    auto stride = [&](int64_t l) {
+        return (uint64_t) lamina::core::ExpertCache::slot_stride((int64_t) lay.blob_bytes(l));
+    };
+    // the RAM a pin saves: the main GPU's of the layers --prompt-split's later stages run stay in the arena too
+    // (load_experts), a tier's leave it
+    auto saves = [&](uint8_t code, int64_t l) -> uint64_t {
+        return code == 1 && rv.prompt_split > 0 && l >= (int64_t) rv.prompt_split ? 0 : lay.blob_bytes(l);
+    };
+    // into `out`: the profile's entries from `from` on, up to `budget` bytes of slots, or until `want` bytes of RAM
+    // are saved (0: no such goal), past those pinned already and those of layers from `below` on
+    struct Took {
+        uint64_t slots = 0, saved = 0;
+    };
+    auto take = [&](size_t from, size_t to, uint64_t budget, uint64_t want, uint8_t code, int64_t below,
+                    std::vector<std::pair<int32_t, int32_t>>& out) {
+        Took t;
+        for (size_t i = from; i < to && (want == 0 || t.saved < want); ++i) {
+            const auto& pr = profile[i];
+            const size_t at = (size_t) pr.first * (size_t) g.n_expert + (size_t) pr.second;
+            if (vram_only[at] != 0 || pr.first >= below) continue;
+            const uint64_t b = stride(pr.first);
+            if (t.slots + b > budget) break;
+            t.slots += b;
+            t.saved += saves(code, pr.first);
+            vram_only[at] = code;
+            out.push_back(pr);
+        }
+        return t;
+    };
+    // where each tier's experts begin in the profile: after the main GPU's cache and the tiers' before it, each
+    // tier's cache estimated from its VRAM now (its card's size, else what is free less its reserve)
+    std::vector<size_t> tier_from(rv.tier_gpus.size(), n_main);
+    std::vector<uint64_t> tier_room(rv.tier_gpus.size(), 0);
+    for (size_t t = 0; t < rv.tier_gpus.size(); ++t) {
+        size_t free_b = 0, total_b = 0;
+        {
+            const lamina::core::OnDevice on(rv.tier_gpus[t]);
+            lamina::core::device_mem_info(&free_b, &total_b);
+        }
+        const uint64_t reserve = (uint64_t) (rv.tier_set[t].reserve_mib * kMiB);
+        tier_room[t] = rv.tier_set[t].gib > 0 ? (uint64_t) (rv.tier_set[t].gib * kGiB)
+                                              : (free_b > reserve ? (uint64_t) free_b - reserve : 0);
+        if (t + 1 == rv.tier_gpus.size()) break;
+        uint64_t used = 0;
+        size_t i = tier_from[t];
+        for (; i < profile.size() && used + stride(profile[i].first) <= tier_room[t]; ++i)
+            used += stride(profile[i].first);
+        tier_from[t + 1] = i;
+    }
+    // with --prompt-split the third GPU takes the layers before the split: the later stages stream theirs
+    const int64_t third_below = rv.prompt_split > 0 ? (int64_t) rv.prompt_split : g.n_layers;
+    auto below_of = [&](size_t t) { return t == 1 ? third_below : g.n_layers; };
+    Took main_took, tier_took[lamina::core::kMaxGpuTiers];
+    if (pin_auto != -1) main_took = take(0, n_main, (uint64_t) (o.vram_pin_gib * kGiB), 0, 1, g.n_layers, pin1);
+    for (size_t t = 0; t < rv.tier_gpus.size(); ++t)
+        if (rv.tier_set[t].vram_only > 0)
+            tier_took[t] = take(tier_from[t], profile.size(), rv.tier_set[t].vram_only, 0, (uint8_t) (2 + t),
+                                below_of(t), tier_pins[t]);
+    // vram-only=auto: what keeps the arena, beside the PLE table in RAM, within the RAM's room (and its spare)
+    if (pin_auto != -2) {
+        uint64_t saved = main_took.saved;
+        for (size_t t = 0; t < rv.tier_gpus.size(); ++t) saved += tier_took[t].saved;
+        const uint64_t in_ram = lay.total - std::min(lay.total, saved);
+        const uint64_t room = lamina::platform::ram_fit(0).room();
+        const uint64_t margin = 256ull << 20;   // the RAM's availability as it moves until the arena takes it
+        const uint64_t need =
+            room == UINT64_MAX || in_ram + ple_ram + margin <= room ? 0 : in_ram + ple_ram + margin - room;
+        size_t at = 0;   // the auto card, tier `at` (pin_auto >= 0)
+        for (size_t t = 0; t < rv.tier_set.size(); ++t)
+            if (rv.tier_set[t].vram_only_auto) at = t;
+        const Took got = need == 0        ? Took{}
+                         : pin_auto == -1 ? (main_took = take(0, n_main, UINT64_MAX, need, 1, g.n_layers, pin1))
+                                          : (tier_took[at] = take(tier_from[at], profile.size(), tier_room[at], need,
+                                                                  (uint8_t) (2 + at), below_of(at), tier_pins[at]));
+        const std::string who = pin_auto == -1 ? std::string("main") : kTierName[at];
+        std::fprintf(stderr,
+                     "lamina: vram-only=auto: the experts in RAM %.1f GiB%s, its room %.1f GiB: %.2f GiB "
+                     "of them only in the %s GPU's VRAM\n",
+                     (double) in_ram / kGiB, ple_ram > 0 ? " beside the PLE table" : "", (double) room / kGiB,
+                     (double) got.saved / kGiB, who.c_str());
+        if (got.saved < need) {
+            std::fprintf(stderr,
+                         "lamina: vram-only=auto: %.2f GiB of experts must leave the RAM, and the %s GPU "
+                         "holds %.2f GiB of them: a smaller quant of the model, or vram-only on another card "
+                         "too\n",
+                         (double) need / kGiB, who.c_str(), (double) got.saved / kGiB);
+            return 1;
+        }
+    }
+    std::string line;
+    auto put = [&](const char* who, size_t n, const Took& t) {
+        if (n == 0) return;
+        char b[160];
+        std::snprintf(b, sizeof b, "%s%s %zu (%.2f GiB of slots, %.2f GiB fewer in RAM)", line.empty() ? "" : ", ", who,
+                      n, (double) t.slots / kGiB, (double) t.saved / kGiB);
+        line += b;
+    };
+    put("the main GPU", pin1.size(), main_took);
+    for (size_t t = 0; t < rv.tier_gpus.size(); ++t)
+        put((std::string("the ") + kTierName[t] + " GPU").c_str(), tier_pins[t].size(), tier_took[t]);
+    std::fprintf(stderr,
+                 "lamina: experts only in VRAM: %s; the RAM holds the others (the main GPU's cache holds "
+                 "the profile's first %zu)\n",
+                 line.empty() ? "none" : line.c_str(), n_main);
+    if (!load_experts()) return 1;
+    start_ple_ram();
+    return 0;
+}
+
+// the main GPU's expert cache at that size, or smaller where an automatic one leaves its card too little; a size asked
+// for that does not fit is refused (ExpertCache::open)
+int FlashEngine::open_cache() {
     if (rv.expert_cache > 0) {
         // With `--expert-cache auto` the reserve must still be free once the slots are WRITTEN: under WDDM an
         // allocation is not resident until it is touched, and the free figure read before it can be ~1 GB too
@@ -1176,10 +1298,9 @@ int FlashEngine::size_cache() {
         // chunks belong to the device current at its first call, the main one).
         int zero_reads = 0;
         for (int attempt = 0;; ++attempt) {
-            const bool ok =
-                sized_slots.empty()
-                    ? xcache.open(rv.expert_cache, g.n_layers, g.n_expert, (int64_t) xlay.max_blob, err, kv_elastic)
-                    : xcache.open_sized(sized_slots, g.n_layers, g.n_expert, err, kv_elastic);
+            const bool ok = slot_sizes.empty() ? xcache.open(rv.expert_cache, g.n_layers, g.n_expert,
+                                                             (int64_t) xlay.max_blob, err, kv_elastic)
+                                               : xcache.open_sized(slot_sizes, g.n_layers, g.n_expert, err, kv_elastic);
             if (!ok) {
                 std::fprintf(stderr, "lamina: %s\n", err.c_str());
                 return 1;
@@ -1202,23 +1323,23 @@ int FlashEngine::size_cache() {
             xcache.close();
             if (keep_bytes <= 0) {
                 rv.expert_cache = 0;
-                sized_slots.clear();
+                slot_sizes.clear();
                 break;
             }
-            if (!sized_slots.empty()) {
+            if (!slot_sizes.empty()) {
                 int64_t used = 0;
                 size_t keep = 0;
-                while (keep < sized_slots.size() &&
-                       used + lamina::core::ExpertCache::slot_stride(sized_slots[keep]) <= keep_bytes)
-                    used += lamina::core::ExpertCache::slot_stride(sized_slots[keep++]);
-                sized_slots.resize(keep);
+                while (keep < slot_sizes.size() &&
+                       used + lamina::core::ExpertCache::slot_stride(slot_sizes[keep]) <= keep_bytes)
+                    used += lamina::core::ExpertCache::slot_stride(slot_sizes[keep++]);
+                slot_sizes.resize(keep);
                 rv.expert_cache = (int) keep;
             } else {
                 rv.expert_cache = (int) (keep_bytes / (int64_t) xlay.max_blob);
             }
             if (rv.expert_cache <= 0) {
                 rv.expert_cache = 0;
-                sized_slots.clear();
+                slot_sizes.clear();
                 break;
             }
         }
@@ -1249,119 +1370,6 @@ int FlashEngine::fill_cache() {
     // ONCE: with `slots` pairs and `slots` slots the cache is full when this returns, so the decode-time
     // admission finds no room and every non-profiled expert stays a CPU miss.  That is what makes the profile
     // the policy rather than a hint.
-    if (pinning) {
-        const auto& lay = xlay;
-        const size_t n_main = (size_t) std::min<int64_t>((int64_t) profile.size(), xcache.slots());
-        tier_pins.assign(rv.tier_gpus.size(), {});
-        vram_only.assign((size_t) (g.n_layers * g.n_expert), 0);
-        auto stride = [&](int64_t l) {
-            return (uint64_t) lamina::core::ExpertCache::slot_stride((int64_t) lay.blob_bytes(l));
-        };
-        // the RAM a pin saves: the main GPU's of the layers --prompt-split's later stages run stay in the arena too
-        // (load_experts), a tier's leave it
-        auto saves = [&](uint8_t code, int64_t l) -> uint64_t {
-            return code == 1 && rv.prompt_split > 0 && l >= (int64_t) rv.prompt_split ? 0 : lay.blob_bytes(l);
-        };
-        // into `out`: the profile's entries from `from` on, up to `budget` bytes of slots, or until `want` bytes of RAM
-        // are saved (0: no such goal), past those pinned already and those of layers from `below` on
-        struct Took {
-            uint64_t slots = 0, saved = 0;
-        };
-        auto take = [&](size_t from, size_t to, uint64_t budget, uint64_t want, uint8_t code, int64_t below,
-                        std::vector<std::pair<int32_t, int32_t>>& out) {
-            Took t;
-            for (size_t i = from; i < to && (want == 0 || t.saved < want); ++i) {
-                const auto& pr = profile[i];
-                const size_t at = (size_t) pr.first * (size_t) g.n_expert + (size_t) pr.second;
-                if (vram_only[at] != 0 || pr.first >= below) continue;
-                const uint64_t b = stride(pr.first);
-                if (t.slots + b > budget) break;
-                t.slots += b;
-                t.saved += saves(code, pr.first);
-                vram_only[at] = code;
-                out.push_back(pr);
-            }
-            return t;
-        };
-        // where each tier's experts begin in the profile: after the main GPU's cache and the tiers' before it, each
-        // tier's cache estimated from its VRAM now (its card's size, else what is free less its reserve)
-        std::vector<size_t> tier_from(rv.tier_gpus.size(), n_main);
-        std::vector<uint64_t> tier_room(rv.tier_gpus.size(), 0);
-        for (size_t t = 0; t < rv.tier_gpus.size(); ++t) {
-            size_t free_b = 0, total_b = 0;
-            {
-                const lamina::core::OnDevice on(rv.tier_gpus[t]);
-                lamina::core::device_mem_info(&free_b, &total_b);
-            }
-            const uint64_t reserve = (uint64_t) (rv.tier_set[t].reserve_mib * kMiB);
-            tier_room[t] = rv.tier_set[t].gib > 0 ? (uint64_t) (rv.tier_set[t].gib * kGiB)
-                                                  : (free_b > reserve ? (uint64_t) free_b - reserve : 0);
-            if (t + 1 == rv.tier_gpus.size()) break;
-            uint64_t used = 0;
-            size_t i = tier_from[t];
-            for (; i < profile.size() && used + stride(profile[i].first) <= tier_room[t]; ++i)
-                used += stride(profile[i].first);
-            tier_from[t + 1] = i;
-        }
-        // with --prompt-split the third GPU takes the layers before the split: the later stages stream theirs
-        const int64_t third_below = rv.prompt_split > 0 ? (int64_t) rv.prompt_split : g.n_layers;
-        auto below_of = [&](size_t t) { return t == 1 ? third_below : g.n_layers; };
-        Took main_took, tier_took[lamina::core::kMaxGpuTiers];
-        if (pin_auto != -1) main_took = take(0, n_main, (uint64_t) (o.vram_pin_gib * kGiB), 0, 1, g.n_layers, pin1);
-        for (size_t t = 0; t < rv.tier_gpus.size(); ++t)
-            if (rv.tier_set[t].vram_only > 0)
-                tier_took[t] = take(tier_from[t], profile.size(), rv.tier_set[t].vram_only, 0, (uint8_t) (2 + t),
-                                    below_of(t), tier_pins[t]);
-        // vram-only=auto: what keeps the arena, beside the PLE table in RAM, within the RAM's room (and its spare)
-        if (pin_auto != -2) {
-            uint64_t saved = main_took.saved;
-            for (size_t t = 0; t < rv.tier_gpus.size(); ++t) saved += tier_took[t].saved;
-            const uint64_t in_ram = lay.total - std::min(lay.total, saved);
-            const uint64_t room = lamina::platform::ram_fit(0).room();
-            const uint64_t margin = 256ull << 20;   // the RAM's availability as it moves until the arena takes it
-            const uint64_t need =
-                room == UINT64_MAX || in_ram + ple_ram + margin <= room ? 0 : in_ram + ple_ram + margin - room;
-            size_t at = 0;   // the auto card, tier `at` (pin_auto >= 0)
-            for (size_t t = 0; t < rv.tier_set.size(); ++t)
-                if (rv.tier_set[t].vram_only_auto) at = t;
-            const Took got = need == 0 ? Took{}
-                             : pin_auto == -1
-                                 ? (main_took = take(0, n_main, UINT64_MAX, need, 1, g.n_layers, pin1))
-                                 : (tier_took[at] = take(tier_from[at], profile.size(), tier_room[at], need,
-                                                         (uint8_t) (2 + at), below_of(at), tier_pins[at]));
-            const std::string who = pin_auto == -1 ? std::string("main") : kTierName[at];
-            std::fprintf(stderr,
-                         "lamina: vram-only=auto: the experts in RAM %.1f GiB%s, its room %.1f GiB: %.2f GiB "
-                         "of them only in the %s GPU's VRAM\n",
-                         (double) in_ram / kGiB, ple_ram > 0 ? " beside the PLE table" : "", (double) room / kGiB,
-                         (double) got.saved / kGiB, who.c_str());
-            if (got.saved < need) {
-                std::fprintf(stderr,
-                             "lamina: vram-only=auto: %.2f GiB of experts must leave the RAM, and the %s GPU "
-                             "holds %.2f GiB of them: a smaller quant of the model, or vram-only on another card "
-                             "too\n",
-                             (double) need / kGiB, who.c_str(), (double) got.saved / kGiB);
-                return 1;
-            }
-        }
-        std::string line;
-        auto put = [&](const char* who, size_t n, const Took& t) {
-            if (n == 0) return;
-            char b[160];
-            std::snprintf(b, sizeof b, "%s%s %zu (%.2f GiB of slots, %.2f GiB fewer in RAM)", line.empty() ? "" : ", ",
-                          who, n, (double) t.slots / kGiB, (double) t.saved / kGiB);
-            line += b;
-        };
-        put("the main GPU", pin1.size(), main_took);
-        for (size_t t = 0; t < rv.tier_gpus.size(); ++t)
-            put((std::string("the ") + kTierName[t] + " GPU").c_str(), tier_pins[t].size(), tier_took[t]);
-        std::fprintf(stderr,
-                     "lamina: experts only in VRAM: %s; the RAM holds the others (the main GPU's cache holds "
-                     "the profile's first %zu)\n",
-                     line.empty() ? "none" : line.c_str(), n_main);
-        if (!load_experts()) return 1;
-        start_ple_ram();
-    }
     if (!profile.empty() && srcp != nullptr) {
         const int64_t want = std::min<int64_t>((int64_t) profile.size(), xcache.slots());
         std::vector<std::array<int32_t, 3>> from_model;   // (slot, layer, expert): only in VRAM, read from the model
