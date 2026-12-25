@@ -143,8 +143,8 @@ struct ServeLines {
     std::function<void(const std::string& line)> lend;
     std::function<void()> unlend;
     std::function<bool()> idle;
-    std::function<bool()> turn;
-    std::function<void(int slot)> stop;
+    std::function<bool()> turn{};
+    std::function<void(int slot)> stop{};
 };
 int serve_lines(ServeInput& in, const ServeLines& h);
 
